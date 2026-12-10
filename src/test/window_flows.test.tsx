@@ -2018,13 +2018,34 @@ describe("Argentum's marks", () => {
     expect(shown()).toMatch(/\/original\/101\?r=/);
     expect(viewer(host)).not.toBeNull(); // the switch doesn't close the viewer
     await key(viewer(host)!, "\\");
-    expect(shown()).toMatch(/\/edited\/101\/00000000000000aa$/);
+    expect(shown()).toMatch(/\/edited\/101\/00000000000000aa\?r=\d+$/);
     expect(picked()).toBe("Edited");
 
     // A photo not edited has nothing to switch.
     await key(viewer(host)!, "ArrowRight");
     await wait(100);
     expect(viewer(host)!.querySelector(".view-switch")).toBeNull();
+  });
+
+  test("a version rendered again under its own name is asked for again, not taken from the cache", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    be.rendered.set(101, "00000000000000aa");
+    const host = await renderApp();
+    await doubleClick(tile(host, 101));
+    await wait(100);
+    const shown = () => viewer(host)!.querySelector(".viewer-img")!.getAttribute("src")!;
+    await click(byText(viewer(host)!, ".view-switch button", "Original"));
+    await click(byText(viewer(host)!, ".view-switch button", "Edited"));
+    const before = shown();
+    expect(before).toMatch(/\/edited\/101\/00000000000000aa\?r=\d+$/);
+    const rev = Number(before.split("?r=")[1]);
+    // Argentum made it again (Render again, a new rule): same version, the photo's next revision.
+    await act(async () => {
+      await emit("edits-progress", { done: 1, total: 1, changed: 1, finished: false, photos: [{ id: 101, rev: rev + 1, w: 300, h: 200 }] });
+    });
+    await wait(50);
+    expect(shown()).toBe(before.replace(`?r=${rev}`, `?r=${rev + 1}`));
   });
 
   test("an edit Argentum hasn't rendered says why it doesn't show yet", async () => {

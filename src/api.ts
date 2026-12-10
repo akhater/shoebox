@@ -820,8 +820,10 @@ export const thumbUrl = (id: number, rev: number) => `${BASE}/thumb/${id}?r=${re
 export const previewUrl = (id: number, rev: number) => `${BASE}/preview/${id}?r=${rev}`;
 /** Thumbnails and previews of an edited photo are its edited ones; this is its own preview. */
 export const originalUrl = (id: number, rev: number) => `${BASE}/original/${id}?r=${rev}`;
-/** The preview of one edited version of a photo (`FileEdit.version`), unchanging. */
-export const editedUrl = (id: number, version: string) => `${BASE}/edited/${id}/${version}`;
+/** The preview of one edited version of a photo (`FileEdit.version`). `rev` is the photo's: a
+ *  version made again keeps its name (Render again, a new Argentum rule), and the photo gets a new
+ *  revision then, so the window asks for the new picture. */
+export const editedUrl = (id: number, version: string, rev: number) => `${BASE}/edited/${id}/${version}?r=${rev}`;
 /** The photo read from its original (disk plugged in) at this long edge; 0 = full size. `rev`
  *  is its preview's: a turned photo is asked for again, turned. */
 export const fullUrl = (id: number, long: number, rev: number) => `${BASE}/full/${id}?long=${long}&r=${rev}`;

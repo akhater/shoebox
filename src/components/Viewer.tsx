@@ -467,7 +467,7 @@ export function Viewer({
       }),
     );
   const picture =
-    chosen === null ? originalUrl(id, rev) : chosen && shownVersion ? editedUrl(id, shownVersion) : previewUrl(id, rev);
+    chosen === null ? originalUrl(id, rev) : chosen && shownVersion ? editedUrl(id, shownVersion, rev) : previewUrl(id, rev);
   // Back and forth between the photo's own pictures and its edit (\).
   const toggleEdited = () => {
     if (!versions.length) return;
