@@ -18,6 +18,7 @@
 
 mod edited;
 mod fingerprint;
+mod mark;
 mod name;
 mod raw;
 mod read;
@@ -25,6 +26,7 @@ mod read;
 use std::fmt;
 
 pub use fingerprint::Fingerprint;
+pub use mark::rule_mark;
 pub use name::{EXTENSION, SidecarName, parse_sidecar_name, sidecar_name};
 pub use raw::is_raw;
 
