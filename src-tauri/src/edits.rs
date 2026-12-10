@@ -77,9 +77,19 @@ pub struct Checked {
     pub changed: u64,
 }
 
-/// A sidecar's mark and its edit's fingerprint; one that doesn't read as a
-/// sidecar has none (Argentum shows its photo unedited).
-fn mark(bytes: &[u8], photo: &str) -> (i64, Option<Vec<u8>>) {
+/// What a sidecar says: its mark and its edit's fingerprint (one that doesn't
+/// read as a sidecar has none: Argentum shows its photo unedited), and for a
+/// photo's own sidecar its rule mark ('' for none), which the renders of the
+/// photo's edit and of its virtual copies' follow (see renders.rs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Said {
+    kind: i64,
+    fingerprint: Option<Vec<u8>>,
+    rule: Option<String>,
+}
+
+fn said(bytes: &[u8], photo: &str, own: bool) -> Said {
+    let rule = own.then(|| agdata::rule_mark(bytes).unwrap_or_default());
     match agdata::status(bytes, agdata::is_raw(photo)) {
         Ok(s) => {
             let kind = match s.kind {
@@ -87,9 +97,9 @@ fn mark(bytes: &[u8], photo: &str) -> (i64, Option<Vec<u8>>) {
                 agdata::Kind::Edit => EDIT,
                 agdata::Kind::Film => FILM,
             };
-            (kind, Some(s.fingerprint.as_bytes().to_vec()))
+            Said { kind, fingerprint: Some(s.fingerprint.as_bytes().to_vec()), rule }
         }
-        Err(_) => (NONE, None),
+        Err(_) => Said { kind: NONE, fingerprint: None, rule },
     }
 }
 
@@ -126,9 +136,9 @@ fn known<'a>(db: &Connection, folder_id: i64, listed: &'a [Listed]) -> Result<Ve
     Ok(known)
 }
 
-/// Reads, in `dir`, the sidecars new or changed since last read: each one's
-/// mark and fingerprint, or None for one kept as it was.
-fn read(dir: &Path, known: &[Known]) -> Vec<Option<(i64, Option<Vec<u8>>)>> {
+/// Reads, in `dir`, the sidecars new or changed since last read: what each
+/// one says, or None for one kept as it was.
+fn read(dir: &Path, known: &[Known]) -> Vec<Option<Said>> {
     known
         .iter()
         .map(|k| {
@@ -138,7 +148,7 @@ fn read(dir: &Path, known: &[Known]) -> Vec<Option<(i64, Option<Vec<u8>>)>> {
                 return None;
             }
             match std::fs::read(dir.join(&k.listed.name)) {
-                Ok(bytes) => Some(mark(&bytes, k.photo)),
+                Ok(bytes) => Some(said(&bytes, k.photo, k.copy.is_empty())),
                 Err(e) => {
                     log::warn!("can't read {}: {e}", dir.join(&k.listed.name).display());
                     None
@@ -150,17 +160,18 @@ fn read(dir: &Path, known: &[Known]) -> Vec<Option<(i64, Option<Vec<u8>>)>> {
 
 /// Stores what was read, and stamps every sidecar listed as seen by `seen`
 /// (never back: a later look's stamp stays).
-fn write(db: &Connection, known: &[Known], read: Vec<Option<(i64, Option<Vec<u8>>)>>, seen: i64) -> Result<Checked> {
+fn write(db: &Connection, known: &[Known], read: Vec<Option<Said>>, seen: i64) -> Result<Checked> {
     let mut checked = Checked::default();
     for (k, new) in known.iter().zip(read) {
         match new {
-            Some((kind, fingerprint)) => {
+            Some(Said { kind, fingerprint, rule }) => {
                 db.execute(
-                    "INSERT INTO edits (file_id, copy_id, size, mtime, kind, fingerprint, seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO edits (file_id, copy_id, size, mtime, kind, fingerprint, seen, rule_mark)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT (file_id, copy_id) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
-                        kind = excluded.kind, fingerprint = excluded.fingerprint, seen = MAX(seen, excluded.seen)",
-                    params![k.file_id, k.copy, k.listed.size, k.listed.mtime, kind, fingerprint, seen],
+                        kind = excluded.kind, fingerprint = excluded.fingerprint, seen = MAX(seen, excluded.seen),
+                        rule_mark = excluded.rule_mark",
+                    params![k.file_id, k.copy, k.listed.size, k.listed.mtime, kind, fingerprint, seen, rule],
                 )?;
                 checked.read += 1;
                 let before = k.old.as_ref().map_or((NONE, None), |(_, _, kind, f)| (*kind, f.as_deref()));
