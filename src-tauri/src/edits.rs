@@ -4,7 +4,9 @@
 //! edited, and how (an edit, or a film look), as Argentum marks it.
 //!
 //! A sidecar is read only when it is new or its size or date changed since
-//! it was last read; one never downloaded from the cloud is never read. A
+//! it was last read, or it was read by another rule ([`READER`]: those are
+//! read again in the background when their disk is plugged in, and by any
+//! look at their folder); one never downloaded from the cloud is never read. A
 //! sidecar gone is forgotten only after a complete listing of a folder that
 //! could be read, like a file marked missing; a missing file keeps its
 //! sidecars, as an offline one does. The photo's mark (`photos.edit_kind`,
@@ -29,6 +31,17 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const NONE: i64 = 0;
 pub const EDIT: i64 = 1;
 pub const FILM: i64 = 2;
+
+/// What a sidecar is read with (`edits.reader`): the version of the rule
+/// that marks a photo edited (`agdata::RULE_VERSION`), and what this module
+/// takes from a sidecar besides ([`TAKES`]). A sidecar read with another is
+/// read again though it didn't change: a photo's mark follows the new rule
+/// without Argentum saving its edit again.
+pub const READER: i64 = agdata::RULE_VERSION as i64 * 1000 + TAKES;
+
+/// What this module takes from a sidecar besides its mark and fingerprint;
+/// goes up when it takes something more. 1: a photo's own rule mark.
+const TAKES: i64 = 1;
 
 /// How long a folder handed to Argentum is looked at again on each return
 /// to the window while nothing in it changes.
@@ -109,19 +122,30 @@ fn differs(old: (i64, Option<&[u8]>), new: (i64, Option<&[u8]>)) -> bool {
 }
 
 /// A listed sidecar of a file the catalog knows: its photo's file name, file,
-/// copy, and the size, date, mark and fingerprint it was last read with.
+/// copy, and what it was last read as.
 struct Known<'a> {
     listed: &'a Listed,
     photo: &'a str,
     file_id: i64,
     copy: String,
-    old: Option<(i64, i64, i64, Option<Vec<u8>>)>,
+    old: Option<Old>,
+}
+
+/// A sidecar as it was last read: its size and date then, its mark and
+/// fingerprint, and what it was read with ([`READER`]).
+struct Old {
+    size: i64,
+    mtime: i64,
+    kind: i64,
+    fingerprint: Option<Vec<u8>>,
+    reader: i64,
 }
 
 fn known<'a>(db: &Connection, folder_id: i64, listed: &'a [Listed]) -> Result<Vec<Known<'a>>> {
     let mut file = db.prepare_cached("SELECT id FROM files WHERE folder_id = ?1 AND name = ?2")?;
-    let mut edit =
-        db.prepare_cached("SELECT size, mtime, kind, fingerprint FROM edits WHERE file_id = ?1 AND copy_id = ?2")?;
+    let mut edit = db.prepare_cached(
+        "SELECT size, mtime, kind, fingerprint, reader FROM edits WHERE file_id = ?1 AND copy_id = ?2",
+    )?;
     let mut known = Vec::new();
     for l in listed {
         let Some(name) = agdata::parse_sidecar_name(&l.name) else { continue };
@@ -129,21 +153,32 @@ fn known<'a>(db: &Connection, folder_id: i64, listed: &'a [Listed]) -> Result<Ve
             continue;
         };
         let copy = name.copy.unwrap_or_default().to_string();
-        let old =
-            edit.query_row(params![file_id, copy], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let old = edit
+            .query_row(params![file_id, copy], |r| {
+                Ok(Old {
+                    size: r.get(0)?,
+                    mtime: r.get(1)?,
+                    kind: r.get(2)?,
+                    fingerprint: r.get(3)?,
+                    reader: r.get(4)?,
+                })
+            })
+            .optional()?;
         known.push(Known { listed: l, photo: name.photo, file_id, copy, old });
     }
     Ok(known)
 }
 
-/// Reads, in `dir`, the sidecars new or changed since last read: what each
-/// one says, or None for one kept as it was.
+/// Reads, in `dir`, the sidecars new or changed since last read, or read
+/// with another [`READER`]: what each one says, or None for one kept as it was.
 fn read(dir: &Path, known: &[Known]) -> Vec<Option<Said>> {
     known
         .iter()
         .map(|k| {
-            let same =
-                k.old.as_ref().is_some_and(|(size, mtime, ..)| *size == k.listed.size && *mtime == k.listed.mtime);
+            let same = k
+                .old
+                .as_ref()
+                .is_some_and(|o| o.size == k.listed.size && o.mtime == k.listed.mtime && o.reader == READER);
             if same || k.listed.placeholder {
                 return None;
             }
@@ -166,15 +201,15 @@ fn write(db: &Connection, known: &[Known], read: Vec<Option<Said>>, seen: i64) -
         match new {
             Some(Said { kind, fingerprint, rule }) => {
                 db.execute(
-                    "INSERT INTO edits (file_id, copy_id, size, mtime, kind, fingerprint, seen, rule_mark)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO edits (file_id, copy_id, size, mtime, kind, fingerprint, seen, rule_mark, reader)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT (file_id, copy_id) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
                         kind = excluded.kind, fingerprint = excluded.fingerprint, seen = MAX(seen, excluded.seen),
-                        rule_mark = excluded.rule_mark",
-                    params![k.file_id, k.copy, k.listed.size, k.listed.mtime, kind, fingerprint, seen, rule],
+                        rule_mark = excluded.rule_mark, reader = excluded.reader",
+                    params![k.file_id, k.copy, k.listed.size, k.listed.mtime, kind, fingerprint, seen, rule, READER],
                 )?;
                 checked.read += 1;
-                let before = k.old.as_ref().map_or((NONE, None), |(_, _, kind, f)| (*kind, f.as_deref()));
+                let before = k.old.as_ref().map_or((NONE, None), |o| (o.kind, o.fingerprint.as_deref()));
                 checked.changed += u64::from(differs(before, (kind, fingerprint.as_deref())));
             }
             // Unchanged, in the cloud, or unreadable right now: kept as it was.
@@ -278,6 +313,45 @@ pub fn check_folder(cat: &Catalog, folder: &Path) -> Result<Checked> {
     let mut checked = write(&tx, &known, read, seen)?;
     checked.changed += forget(&tx, volume_id, &rel, false, seen, &[])?;
     tx.commit()?;
+    Ok(checked)
+}
+
+/// The folders on disk `volume_id` holding a sidecar read with another
+/// [`READER`] (an older rule's), of a file there. Few photos are edited: a
+/// look at every sidecar the catalog knows costs little, and it runs in the
+/// background, once per disk plugged in.
+pub fn folders_to_read_again(db: &Connection, volume_id: i64) -> Result<Vec<String>> {
+    let folders = db
+        .prepare(&format!(
+            "SELECT DISTINCT fo.rel_path FROM edits e JOIN files f ON f.id = e.file_id
+               JOIN folders fo ON fo.id = f.folder_id
+              WHERE e.reader <> ?1 AND fo.volume_id = ?2 AND f.state = {FILE_PRESENT}
+              ORDER BY fo.rel_path"
+        ))?
+        .query_map(params![READER, volume_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(folders)
+}
+
+/// Reads again the sidecars on disk `volume_id` read with another
+/// [`READER`] (see [`folders_to_read_again`]), folder by folder as
+/// [`check_folder`] does, so the catalog is held one folder at a time.
+/// Stops when the disk goes; what's left is read the next time.
+pub fn read_again(cat: &Catalog, volume_id: i64) -> Result<Checked> {
+    let folders = folders_to_read_again(&*cat.read()?, volume_id)?;
+    let mut checked = Checked::default();
+    for rel in folders {
+        let Ok(folder) = cat.folder_path(volume_id, &rel) else {
+            // Not plugged in any more, or this folder not there now.
+            if cat.mount_of(volume_id).is_none() {
+                break;
+            }
+            continue;
+        };
+        let c = check_folder(cat, Path::new(&folder))?;
+        checked.read += c.read;
+        checked.changed += c.changed;
+    }
     Ok(checked)
 }
 

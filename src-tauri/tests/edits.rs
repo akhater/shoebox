@@ -361,6 +361,75 @@ fn a_sidecar_rewritten_within_the_same_second_is_read_again() {
     );
 }
 
+/// Lens Blur: no edit to the rule before version 2, an edit since.
+const LENS_BLUR: &str = r#"{"version":1,"rating":0,"adjustments":{"lensBlurEnabled":true}}"#;
+
+/// Makes the catalog look as if an older rule read IMG_0's sidecar and saw
+/// no edit in it; its size and date stay as they are.
+fn read_by_an_older_rule(cat: &Catalog) {
+    let changed = cat
+        .db()
+        .execute(
+            "UPDATE edits SET reader = ?1, kind = 0, rule_mark = NULL
+              WHERE file_id = (SELECT id FROM files WHERE name = 'IMG_0.JPG')",
+            [edits::READER - 1000],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(mark(cat, "IMG_0.JPG"), (0, 0));
+}
+
+#[test]
+fn a_sidecar_read_by_an_older_rule_is_read_again_though_unchanged() {
+    let w = World::new("older-rule");
+    w.write("IMG_0.JPG.agdata", LENS_BLUR);
+    w.write("IMG_1.JPG.agdata", EDIT);
+    let cat = w.open(true);
+    scan(&cat);
+    assert_eq!(mark(&cat, "IMG_0.JPG"), (1, 1), "Lens Blur is an edit");
+    read_by_an_older_rule(&cat);
+
+    let report = scan(&cat);
+    assert_eq!(report.edits_read, 1, "only the sidecar read by the older rule: {report:?}");
+    assert_eq!(mark(&cat, "IMG_0.JPG"), (1, 1));
+    let rule_mark: Option<String> = cat
+        .db()
+        .query_row(
+            "SELECT rule_mark FROM edits WHERE file_id = (SELECT id FROM files WHERE name = 'IMG_0.JPG')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rule_mark.as_deref(), Some(""), "what this Shoebox takes besides is read too");
+    assert_eq!(scan(&cat).edits_read, 0, "once");
+}
+
+#[test]
+fn a_disk_plugged_in_has_its_sidecars_read_by_an_older_rule_read_again() {
+    let w = World::new("older-rule-plugged");
+    w.write("IMG_0.JPG.agdata", LENS_BLUR);
+    w.write("IMG_1.JPG.agdata", EDIT);
+    let cat = w.open(true);
+    scan(&cat);
+    let disk: i64 = cat.db().query_row("SELECT id FROM volumes", [], |r| r.get(0)).unwrap();
+    read_by_an_older_rule(&cat);
+    assert_eq!(edits::folders_to_read_again(&cat.db(), disk).unwrap(), ["Photos"]);
+    drop(cat);
+
+    // Unplugged: nothing read, the mark as the older rule left it.
+    let cat = w.open(false);
+    assert_eq!(edits::read_again(&cat, disk).unwrap(), edits::Checked::default());
+    assert_eq!(mark(&cat, "IMG_0.JPG"), (0, 0));
+    drop(cat);
+
+    let cat = w.open(true);
+    assert_eq!(edits::read_again(&cat, disk).unwrap(), edits::Checked { read: 1, changed: 1 });
+    assert_eq!(mark(&cat, "IMG_0.JPG"), (1, 1));
+    assert_eq!(mark(&cat, "IMG_1.JPG"), (1, 1), "read by this rule: kept");
+    assert!(edits::folders_to_read_again(&cat.db(), disk).unwrap().is_empty());
+    assert_eq!(edits::read_again(&cat, disk).unwrap(), edits::Checked::default(), "once");
+}
+
 #[test]
 fn the_grid_filters_and_details_show_the_mark() {
     let w = World::new("views");

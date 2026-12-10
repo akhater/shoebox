@@ -172,3 +172,19 @@ fn the_fingerprint_changes_exactly_when_the_edit_does() {
     }
     assert!(by_edit.len() > 1000, "{} distinct edits", by_edit.len());
 }
+
+#[test]
+fn new_answers_raise_the_rule_version() {
+    // Argentum's answers kept here change when its rule does: callers that
+    // keep answers (a catalog) read their sidecars again only when
+    // RULE_VERSION goes up. A changed corpus with the same rule (more cases,
+    // same answers) needs only the hash here.
+    const CORPUS: (u32, &str) = (2, "82b7ce103776c05a504049abf0a40e9f537efe6298f7d0f38109e077af3932c9");
+    let text = include_str!("fixtures/generated.jsonl").replace("\r\n", "\n");
+    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    assert_eq!(
+        (agdata::RULE_VERSION, hash.as_str()),
+        CORPUS,
+        "the generated corpus changed: if the rule did, raise RULE_VERSION; then put both here"
+    );
+}

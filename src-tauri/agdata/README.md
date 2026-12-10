@@ -39,6 +39,12 @@ let key = status.fingerprint.to_hex(); // re-render when this changes
   heap for a 9.5 MB sidecar. An unreadable sidecar is an `Err`, never a
   panic; Argentum shows its photo unedited.
 
+- **Rule version.** `RULE_VERSION` goes up each time the kind may differ for
+  the same sidecar (the rule follows a newer Argentum). A caller that keeps
+  kinds reads again the sidecars it read under another version. A test ties
+  it to the generated corpus: new answers there fail it until the version
+  goes up.
+
 - **Rule mark.** `rule_mark(bytes)`: the word a photo's own sidecar keeps at
   its top under `agHighlights`, naming the decode rule the photo renders by
   (none: Argentum's oldest rule). An edit keeps its rule, so a render depends

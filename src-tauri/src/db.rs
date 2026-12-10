@@ -429,8 +429,20 @@ fn migrate(conn: &Connection) -> Result<()> {
         let columns = if has_rules { "" } else { SCHEMA_V23 };
         conn.execute_batch(&format!("BEGIN; {columns} PRAGMA user_version = 23; COMMIT;"))?;
     }
+    if version < 24 {
+        // Safe to run again on a catalog that already has it (its version set back by hand).
+        let has_reader = conn.prepare("SELECT 1 FROM pragma_table_info('edits') WHERE name = 'reader'")?.exists([])?;
+        let columns = if has_reader { "" } else { SCHEMA_V24 };
+        conn.execute_batch(&format!("BEGIN; {columns} PRAGMA user_version = 24; COMMIT;"))?;
+    }
     Ok(())
 }
+
+/// `edits.reader`: what each sidecar was read with (`edits::READER`: the
+/// rule's version and what Shoebox takes from a sidecar). One read with
+/// another is read again, though it didn't change; 0 for those read before
+/// this column came, which all are.
+const SCHEMA_V24: &str = "ALTER TABLE edits ADD COLUMN reader INTEGER NOT NULL DEFAULT 0;";
 
 /// The rule Argentum renders an edit by (see renders.rs). `edits.rule_mark`:
 /// the rule mark at the top of a photo's own sidecar (`copy_id` ''), '' for

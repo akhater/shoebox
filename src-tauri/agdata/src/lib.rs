@@ -30,6 +30,15 @@ pub use mark::rule_mark;
 pub use name::{EXTENSION, SidecarName, parse_sidecar_name, sidecar_name};
 pub use raw::is_raw;
 
+/// The version of Argentum's edited rule this crate answers by. It goes up
+/// each time [`status`] may answer differently for the same sidecar, so a
+/// caller that keeps answers knows to ask again for those it got before.
+///
+/// 1: Argentum's rule at 772b1b28 (2026-11-03). 2: at ea7fc370 (2026-12-10):
+/// Lens Blur, Relight and Fog, Camera Look and the Fuji-ish looks, curves
+/// thinned to 16 points, grain on provider looks.
+pub const RULE_VERSION: u32 = 2;
+
 /// How Argentum marks a photo in its library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
