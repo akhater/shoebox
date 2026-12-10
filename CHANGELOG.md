@@ -4,6 +4,26 @@ Newest first. Same format and versioning as Argentum.
 
 ## 26.47.2 - unreleased
 
+### Added
+
+- **Render again.** A photo's details (on a copy whose edits were rendered)
+  and Settings > Argentum (for the edited photos shown) have Argentum render
+  the edits again, kept or failed, for when they look different in Argentum
+  now. Photos shown meanwhile come first; the rest follow. Headless:
+  `shoebox-cli render-edits --photo <id> --force` (or `--folder <folder>`).
+
+### Fixed
+
+- **Edits follow the rule Argentum renders them by.** Argentum keeps the rule
+  an edit is drawn by at the top of the photo's own sidecar, and a virtual
+  copy of a photo with no sidecar of its own takes the newest rule of the
+  Argentum installed. Shoebox now renders an edit again when that rule
+  changes: a new mark on the photo's sidecar, the photo given or losing a
+  sidecar of its own, or, for those copies only, an Argentum update. Edits
+  that keep their rule are not rendered again after an update. A version
+  made again shows its new picture everywhere, the viewer's version switch
+  included.
+
 ## 26.47.1 - 2026-11-17
 
 ### Fixed
