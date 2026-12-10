@@ -330,6 +330,8 @@ pub struct RenderQueue {
     shown: Mutex<Vec<i64>>,
     /// Set when other photos are shown: the look under way ends after its batch.
     newer: AtomicBool,
+    /// Photos whose edits are to be rendered again (Render again), first.
+    again: Mutex<Vec<i64>>,
 }
 
 impl RenderQueue {
@@ -341,6 +343,20 @@ impl RenderQueue {
         self.newer.store(true, Ordering::SeqCst);
         drop(shown);
         self.kick();
+    }
+
+    /// Has the edits of `photos` rendered again, before anything else; None:
+    /// those of the photos shown now. Ends the look under way after its batch.
+    pub fn again(&self, photos: Option<Vec<i64>>) {
+        let photos = photos.unwrap_or_else(|| self.shown.lock().unwrap().clone());
+        *self.again.lock().unwrap() = photos;
+        self.newer.store(true, Ordering::SeqCst);
+        self.kick();
+    }
+
+    /// The photos to render again, from now on the ones being rendered.
+    fn take_again(&self) -> Vec<i64> {
+        std::mem::take(&mut *self.again.lock().unwrap())
     }
 
     /// The photos shown, from now on the ones being rendered.
@@ -388,18 +404,28 @@ fn render_worker(app: AppHandle, cat: Arc<Catalog>, q: Arc<RenderQueue>) {
             continue;
         }
         q.cancel.store(false, Ordering::SeqCst);
-        let photos = q.take();
-        if photos.is_empty() {
+        let (photos, again) = (q.take(), q.take_again());
+        if photos.is_empty() && again.is_empty() {
             continue;
         }
         let Ok(argentum) = renders::argentum(&cat) else { continue };
         let progress = |p: &renders::Progress| {
             let _ = app.emit("edits-progress", p);
         };
-        let options = renders::Options { photos: Some(photos), retry, newer: Some(&q.newer), ..Default::default() };
-        if let Err(e) = renders::render_pending(&cat, &argentum, &options, &q.cancel, &progress) {
-            log::warn!("rendering edits failed: {e:#}");
-            let _ = app.emit("edits-progress", renders::Progress { finished: true, ..Default::default() });
+        // Those asked to be rendered again first, then what the window shows.
+        let looks = [
+            (again, renders::Options { force: true, retry: true, ..Default::default() }),
+            (photos, renders::Options { retry, ..Default::default() }),
+        ];
+        for (photos, options) in looks {
+            if photos.is_empty() || q.cancel.load(Ordering::SeqCst) {
+                continue;
+            }
+            let options = renders::Options { photos: Some(photos), newer: Some(&q.newer), ..options };
+            if let Err(e) = renders::render_pending(&cat, &argentum, &options, &q.cancel, &progress) {
+                log::warn!("rendering edits failed: {e:#}");
+                let _ = app.emit("edits-progress", renders::Progress { finished: true, ..Default::default() });
+            }
         }
         retry = false;
     }
@@ -1048,6 +1074,7 @@ pub fn run() {
             commands::edit_rendering,
             commands::cancel_edit_renders,
             commands::start_edit_renders,
+            commands::render_edits_again,
             commands::show_edits,
             commands::argentum_found,
             commands::argentum_chosen,
@@ -1161,6 +1188,20 @@ mod tests {
         q.start();
         assert!(kicked(&q) && !q.is_stopped());
         assert_eq!(q.take(), [7], "what the window shows meanwhile is rendered");
+    }
+
+    #[test]
+    fn render_again_takes_the_photos_shown_unless_told_which_and_ends_the_look_under_way() {
+        let q = RenderQueue::default();
+        q.show(vec![1, 2]);
+        assert_eq!(q.take(), [1, 2]);
+        q.again(None);
+        assert!(q.newer.load(Ordering::SeqCst), "the look under way ends after its batch");
+        assert_eq!(q.take_again(), [1, 2], "the photos shown");
+        assert!(q.take_again().is_empty(), "once");
+        q.again(Some(vec![7]));
+        assert_eq!(q.take_again(), [7]);
+        assert_eq!(q.take(), [1, 2], "what is shown is still rendered after");
     }
 
     #[test]

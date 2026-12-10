@@ -425,8 +425,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if version < 23 {
         // Safe to run again on a catalog that already has them (its version set back by hand).
-        let has_rules =
-            conn.prepare("SELECT 1 FROM pragma_table_info('edits') WHERE name = 'rule_mark'")?.exists([])?;
+        let has_rules = conn.prepare("SELECT 1 FROM pragma_table_info('edits') WHERE name = 'rule_mark'")?.exists([])?;
         let columns = if has_rules { "" } else { SCHEMA_V23 };
         conn.execute_batch(&format!("BEGIN; {columns} PRAGMA user_version = 23; COMMIT;"))?;
     }

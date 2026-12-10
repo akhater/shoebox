@@ -45,12 +45,15 @@
 //!                                "version": its edited pictures, null until Argentum rendered it;
 //!                                "waiting": a newer edit is still to render; "error": why Argentum
 //!                                couldn't render it). "edited": the version shown in its place
-//!   shoebox-cli render-edits [--photo <id> | --folder <folder>]   has Argentum render the edits
-//!                                not rendered yet (or only one photo's, or one folder's: its sidecars
-//!                                read first, as the window does when it shows the folder), retrying
-//!                                those that failed: {"started","rendered","failed","waiting","changed"};
-//!                                "waiting" = edits on disks not plugged in, "changed" = photos whose
-//!                                pictures shown changed. Without an Argentum
+//!   shoebox-cli render-edits [--photo <id> | --folder <folder>] [--force]   has Argentum render the
+//!                                edits not rendered yet, or made by another rule than Argentum's
+//!                                now (or only one photo's, or one folder's: its sidecars read first,
+//!                                as the window does when it shows the folder), retrying those that
+//!                                failed; with --force (and a photo or a folder), all of them again,
+//!                                as the window's Render again does:
+//!                                {"started","rendered","failed","waiting","changed"}; "waiting" =
+//!                                edits on disks not plugged in, "changed" = photos whose pictures
+//!                                shown changed. Without an Argentum
 //!                                that can: {"argentum":"missing"|"outdated"|"cantStart"}
 //!   shoebox-cli argentum [id]    where Argentum is ("found", null when it isn't on this computer);
 //!                                with a photo's id, opens it there, as the window's Edit in
@@ -447,20 +450,30 @@ fn main() -> anyhow::Result<()> {
         },
         Some("render-edits") => {
             let mut options = shoebox_lib::renders::Options { retry: true, ..Default::default() };
-            match args.get(1).map(String::as_str) {
-                Some("--photo") => {
-                    let id = args.get(2).ok_or_else(|| anyhow::anyhow!("render-edits --photo <id>"))?.parse()?;
-                    options.photos = Some(vec![id]);
+            let mut rest = args[1..].iter().map(String::as_str);
+            while let Some(arg) = rest.next() {
+                match arg {
+                    "--force" => options.force = true,
+                    "--photo" => {
+                        let id = rest.next().ok_or_else(|| anyhow::anyhow!("render-edits --photo <id>"))?.parse()?;
+                        options.photos = Some(vec![id]);
+                    }
+                    "--folder" => {
+                        let folder = rest.next().ok_or_else(|| anyhow::anyhow!("render-edits --folder <folder>"))?;
+                        let at = cat.folder_at(Path::new(folder));
+                        let at = at.ok_or_else(|| anyhow::anyhow!("{folder} isn't on a disk plugged in"))?;
+                        shoebox_lib::edits::check_folder(&cat, Path::new(folder))?;
+                        options.folder = Some(at);
+                    }
+                    other => anyhow::bail!(
+                        "render-edits: unknown {other:?} (--photo <id> or --folder <folder>, and --force)"
+                    ),
                 }
-                Some("--folder") => {
-                    let folder = args.get(2).ok_or_else(|| anyhow::anyhow!("render-edits --folder <folder>"))?;
-                    let at = cat.folder_at(Path::new(folder));
-                    let at = at.ok_or_else(|| anyhow::anyhow!("{folder} isn't on a disk plugged in"))?;
-                    shoebox_lib::edits::check_folder(&cat, Path::new(folder))?;
-                    options.folder = Some(at);
-                }
-                Some(other) => anyhow::bail!("render-edits: unknown {other:?} (--photo <id> or --folder <folder>)"),
-                None => {}
+            }
+            if options.force && options.photos.is_none() && options.folder.is_none() {
+                anyhow::bail!(
+                    "render-edits --force renders one photo or one folder again: add --photo <id> or --folder <folder>"
+                );
             }
             match shoebox_lib::renders::argentum(&cat) {
                 Ok(exporter) => {

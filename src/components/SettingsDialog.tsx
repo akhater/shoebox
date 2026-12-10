@@ -95,6 +95,8 @@ export function SettingsDialog({
 
   // Whether the saved Argentum can render what edits look like.
   const [rendering, setRendering] = useState<EditRendering | null>(null);
+  // Render again asked from here: said once, until the dialog opens again.
+  const [renderedAgain, setRenderedAgain] = useState(false);
   useEffect(() => {
     api.editRendering().then(setRendering).catch(() => {});
   }, []);
@@ -409,6 +411,27 @@ export function SettingsDialog({
               {rendering === "cantStart" && argentum && (
                 <div className="row argentum-update">
                   <span className="warn-text grow">Argentum couldn't start, so edited photos show with their mark only.</span>
+                </div>
+              )}
+              {rendering === "ready" && (
+                <div className="row argentum-update">
+                  <span className="grow">
+                    {renderedAgain
+                      ? "Argentum is rendering the edited photos shown again: they change as each lands."
+                      : "Edits look different in Argentum now? Render the edited photos shown again (the open folder, the photo in the viewer)."}
+                  </span>
+                  <button
+                    className="btn small"
+                    disabled={renderedAgain}
+                    onClick={() =>
+                      api
+                        .renderEditsAgain(null)
+                        .then(() => setRenderedAgain(true))
+                        .catch((e) => setError(String(e)))
+                    }
+                  >
+                    Render again
+                  </button>
                 </div>
               )}
               {rendering === "stopped" && (

@@ -75,3 +75,12 @@ export function renderLine(edits: FileEdit[], rendering: EditRendering | null, p
   if (!plugged) return "The edit shows once its disk is plugged in";
   return rendering === "ready" ? "Argentum is rendering the edit…" : null;
 }
+
+/** Why edits can't be rendered now, in words; null when they can. */
+export function cantRender(rendering: EditRendering) {
+  if (rendering === "outdated") return "Update Argentum to render edits: this version can't render them for Shoebox.";
+  if (rendering === "missing") return "Argentum isn't on this computer: edits are rendered once it is.";
+  if (rendering === "cantStart") return "Argentum couldn't start, so edits can't be rendered now.";
+  if (rendering === "stopped") return "Rendering edits is stopped: start it again from Settings > Argentum.";
+  return null;
+}

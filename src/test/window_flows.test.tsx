@@ -2062,6 +2062,46 @@ describe("Argentum's marks", () => {
     expect(note().textContent).toBe("Argentum is rendering the edit…");
   });
 
+  test("Render again in a photo's details has Argentum render its edits anew, or says why it can't", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    be.rendered.set(101, "00000000000000aa");
+    be.edited.set(102, 1); // not rendered yet: nothing to render again
+    const host = await renderApp();
+    await doubleClick(tile(host, 101));
+    await wait(100);
+    const again = () => be.calls.filter((c) => c.cmd === "render_edits_again").map((c) => c.args.photos);
+    await click(byText(viewer(host)!, ".loc-edit button", /Render again/));
+    await wait(50);
+    expect(again()).toEqual([[101]]);
+    expect(viewer(host)!.querySelector(".viewer-hint")!.textContent).toMatch(/^Argentum is rendering this photo's edits again/);
+
+    be.renders("outdated");
+    await click(byText(viewer(host)!, ".loc-edit button", /Render again/));
+    await wait(50);
+    expect(again(), "not asked of an Argentum that can't").toEqual([[101]]);
+    expect(viewer(host)!.querySelector(".viewer-hint")!.textContent).toMatch(/^Update Argentum to render edits/);
+
+    await key(viewer(host)!, "ArrowRight");
+    await wait(100);
+    expect(viewer(host)!.querySelector(".loc-edit")).toBeTruthy();
+    expect(viewer(host)!.querySelector(".loc-edit button")).toBeNull();
+  });
+
+  test("Render again in Settings has Argentum render the edited photos shown anew", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    const host = await renderApp();
+    await click(byText(host, ".nav-item", /Settings/));
+    await wait(100);
+    const row = () => byText(host, ".modal.settings .argentum-update", /Render the edited photos shown again/);
+    await click(byText(row(), "button", "Render again"));
+    await wait(50);
+    expect(be.calls.filter((c) => c.cmd === "render_edits_again").map((c) => c.args.photos)).toEqual([null]);
+    const said = byText(host, ".modal.settings .argentum-update", /rendering the edited photos shown again/);
+    expect(byText(said, "button", "Render again").matches(":disabled")).toBe(true);
+  });
+
   test("two copies of a photo, each with an edit of its own, are two versions told apart by disk", () => {
     const edit = (version: string, copy: string | null = null) => ({ copy, film: false, version, waiting: false, error: null });
     const files = [

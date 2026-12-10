@@ -468,6 +468,10 @@ impl Job {
     }
 }
 
+/// A render made before renders kept their rule, known now to be by the rule
+/// it has: its file, copy and that rule (`Rule::key`).
+type Known = (i64, String, String);
+
 /// An edit as [`pending`] reads it.
 struct Row {
     file_id: i64,
@@ -485,14 +489,14 @@ struct Row {
 }
 
 /// The edits to render, how many wait for their disk, and the renders made
-/// before they kept their rule that are known now to have been made by the
-/// rule they have (the rule recorded: file, copy, rule).
+/// before renders kept their rule that are known now to be by the rule they
+/// have ([`Known`]).
 fn pending(
     cat: &Catalog,
     argentum: &Exporter,
     options: &Options,
     kept: &[(i64, String)],
-) -> Result<(Vec<Job>, u64, Vec<(i64, String, String)>)> {
+) -> Result<(Vec<Job>, u64, Vec<Known>)> {
     // The photo's own sidecar beside each edit: one lookup by key.
     let rows: Vec<Row> = cat
         .read()?

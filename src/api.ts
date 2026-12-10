@@ -593,6 +593,9 @@ export const api = {
   /** Stops rendering edits until `startEditRenders` (or a restart): scans and plug-ins don't undo it. */
   cancelEditRenders: () => invoke<void>("cancel_edit_renders"),
   startEditRenders: () => invoke<void>("start_edit_renders"),
+  /** Has Argentum render again the edits of these photos (null: of the photos shown), even those
+   *  already rendered: after an Argentum update changed how they look, say. */
+  renderEditsAgain: (photos: number[] | null) => invoke<void>("render_edits_again", { photos }),
   /** What the window shows: these photos' edits are rendered (in this order), in place of those
    *  asked for before, and nothing else; `folder` (a source or a folder) has its sidecars read. */
   showEdits: (folder: Scope | null, photos: number[]) => invoke<void>("show_edits", { folder, photos }),

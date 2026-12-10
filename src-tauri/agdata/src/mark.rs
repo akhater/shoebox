@@ -71,13 +71,17 @@ mod tests {
 
     #[test]
     fn the_later_of_a_key_given_twice_counts() {
-        assert_eq!(rule_mark(br#"{"agHighlights":"pull","agHighlights":"pull-shadows"}"#).as_deref(), Some("pull-shadows"));
+        assert_eq!(
+            rule_mark(br#"{"agHighlights":"pull","agHighlights":"pull-shadows"}"#).as_deref(),
+            Some("pull-shadows")
+        );
     }
 
     #[test]
     fn a_mark_after_a_long_history_is_found() {
         let history = format!("[{}]", vec![r#"{"exposure":0.25,"note":"x"}"#; 50_000].join(","));
-        let text = format!(r#"{{"version":1,"rating":0,"adjustments":{{}},"agHistory":{history},"agHighlights":"pull"}}"#);
+        let text =
+            format!(r#"{{"version":1,"rating":0,"adjustments":{{}},"agHistory":{history},"agHighlights":"pull"}}"#);
         assert!(text.len() > 1_000_000);
         assert_eq!(rule_mark(text.as_bytes()).as_deref(), Some("pull"));
     }

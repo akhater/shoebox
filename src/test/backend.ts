@@ -763,6 +763,8 @@ export function fakeBackend() {
       case "start_edit_renders":
         stoppedRenders = false;
         return null;
+      case "render_edits_again":
+        return null;
       case "show_edits":
         return null;
       case "argentum_found":

@@ -580,10 +580,8 @@ fn renders_made_before_renders_kept_their_rule_are_kept_unless_argentum_chose_it
     cat.db().execute_batch("UPDATE edits SET rendered_rule = NULL, rule_mark = NULL").unwrap();
     let r = render_by(&cat, "build-1", Options::default());
     assert_eq!(r.rendered, 1, "only the copy of the photo with no sidecar: which Argentum made it isn't known");
-    let unknown: i64 = cat
-        .db()
-        .query_row("SELECT COUNT(*) FROM edits WHERE rendered_rule IS NULL", [], |r| r.get(0))
-        .unwrap();
+    let unknown: i64 =
+        cat.db().query_row("SELECT COUNT(*) FROM edits WHERE rendered_rule IS NULL", [], |r| r.get(0)).unwrap();
     assert_eq!(unknown, 2, "a mark not read yet stays not known");
     assert_eq!(render_by(&cat, "build-1", Options::default()), Report::default());
     // Read again (the sidecar rewritten): the rule it had is recorded, nothing rendered.
@@ -593,7 +591,11 @@ fn renders_made_before_renders_kept_their_rule_are_kept_unless_argentum_chose_it
     assert_eq!(render_by(&cat, "build-1", Options::default()), Report::default());
     let recorded: Option<String> = cat
         .db()
-        .query_row("SELECT rendered_rule FROM edits e JOIN files f ON f.id = e.file_id WHERE f.name = 'IMG_0.JPG'", [], |r| r.get(0))
+        .query_row(
+            "SELECT rendered_rule FROM edits e JOIN files f ON f.id = e.file_id WHERE f.name = 'IMG_0.JPG'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(recorded.as_deref(), Some("mark:pull"));
 }
