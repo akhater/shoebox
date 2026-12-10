@@ -635,3 +635,30 @@ fn an_argentum_build_is_told_by_its_programs_size_and_date() {
     assert_ne!(Exporter::new(&program).build(), first, "an update");
     assert_eq!(Exporter::new(&dir.join("gone.exe")).build(), "unknown");
 }
+
+#[test]
+fn render_again_ended_by_other_photos_says_which_it_did_not_reach() {
+    let w = World::new("render-force-left");
+    for i in 0..4 {
+        w.write(&format!("IMG_{i}.JPG.agdata"), EDIT);
+    }
+    let cat = w.open(true);
+    scan(&cat);
+    let ids = ["IMG_0.JPG", "IMG_1.JPG", "IMG_2.JPG", "IMG_3.JPG"].map(|n| photo(&cat, n));
+    render(&cat, false);
+    // Render again on the folder; the viewer steps on as the first batch starts.
+    let newer = AtomicBool::new(false);
+    let again = Options {
+        photos: Some(vec![ids[2], ids[0], ids[3], ids[1]]),
+        force: true,
+        newer: Some(&newer),
+        ..Options::default()
+    };
+    let stepped = |_: &Progress| newer.store(true, Ordering::SeqCst);
+    let r = renders::render_pending(&cat, &argentum("new"), &again, &AtomicBool::new(false), &stepped).unwrap();
+    assert_eq!((r.started, r.rendered), (1, 2), "the batch under way finishes");
+    assert_eq!(r.left, [ids[3], ids[1]], "the rest, in the order asked, to be put back");
+    let rest = Options { photos: Some(r.left), force: true, ..Options::default() };
+    assert_eq!(render_with(&cat, "new", rest, &AtomicBool::new(false)).rendered, 2, "and rendered again after");
+    assert!(render(&cat, false).left.is_empty());
+}

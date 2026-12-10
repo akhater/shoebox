@@ -72,9 +72,13 @@ pub enum Picture {
 }
 
 /// What a look at the edits to render did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    /// The photos whose edits it ended before reaching (other photos asked
+    /// for, or a stop), in the order asked: still to render.
+    #[serde(skip)]
+    pub left: Vec<i64>,
     /// Times Argentum was started.
     pub started: u64,
     pub rendered: u64,
@@ -649,8 +653,9 @@ pub fn render_pending(
     at.photos = settle_photos(cat, ready.iter().map(|g| g[0].photo), &[])?;
     report.changed += at.photos.len() as u64;
     let newer = || options.newer.is_some_and(|n| n.load(Ordering::SeqCst));
-    for batch in todo.chunks(BATCH) {
+    for (n, batch) in todo.chunks(BATCH).enumerate() {
         if cancel.load(Ordering::Relaxed) || newer() {
+            report.left = unreached(&todo[n * BATCH..]);
             break;
         }
         at.changed = report.changed;
@@ -663,6 +668,12 @@ pub fn render_pending(
         let shown = settle_photos(cat, batch.iter().map(|group| group[0].photo), &made)?;
         report.changed += shown.len() as u64;
         at.photos.extend(shown);
+        if cancel.load(Ordering::Relaxed) {
+            // Stopped under way: what this batch didn't make is left too.
+            let after = todo.get((n + 1) * BATCH..).unwrap_or_default();
+            report.left = unreached(batch.iter().filter(|g| !made.contains(&g[0].photo)).chain(after));
+            break;
+        }
     }
     let tidied = tidy(cat)?;
     report.changed += tidied.len() as u64;
@@ -670,6 +681,12 @@ pub fn render_pending(
     at.changed = report.changed;
     progress(&Progress { finished: true, ..at });
     Ok(report)
+}
+
+/// The photos of `groups`, each once, in their order.
+fn unreached<'a>(groups: impl IntoIterator<Item = &'a Vec<Job>>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    groups.into_iter().map(|g| g[0].photo).filter(|p| seen.insert(*p)).collect()
 }
 
 /// Has Argentum render one batch, in a folder of Shoebox's own. Each picture

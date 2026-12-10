@@ -330,33 +330,61 @@ pub struct RenderQueue {
     shown: Mutex<Vec<i64>>,
     /// Set when other photos are shown: the look under way ends after its batch.
     newer: AtomicBool,
-    /// Photos whose edits are to be rendered again (Render again), first.
+    /// Photos whose edits are to be rendered again (Render again), until
+    /// each is: a look ended early puts back those it didn't reach.
     again: Mutex<Vec<i64>>,
+    /// Render again was asked for after the photos shown last changed: it
+    /// goes first. Otherwise the photos shown do, and it goes on after them.
+    again_first: AtomicBool,
 }
 
 impl RenderQueue {
     /// The window shows these photos now (the one in the viewer first, then
-    /// its view's): their edits are rendered, in place of those asked for before.
+    /// its view's): their edits are rendered, in place of those asked for
+    /// before, and ahead of what is still to render again.
     pub fn show(&self, photos: Vec<i64>) {
         let mut shown = self.shown.lock().unwrap();
         *shown = photos;
+        self.again_first.store(false, Ordering::SeqCst);
         self.newer.store(true, Ordering::SeqCst);
         drop(shown);
         self.kick();
     }
 
     /// Has the edits of `photos` rendered again, before anything else; None:
-    /// those of the photos shown now. Ends the look under way after its batch.
+    /// those of the photos shown now. Added to those still to render again.
+    /// Ends the look under way after its batch.
     pub fn again(&self, photos: Option<Vec<i64>>) {
         let photos = photos.unwrap_or_else(|| self.shown.lock().unwrap().clone());
-        *self.again.lock().unwrap() = photos;
+        let mut again = self.again.lock().unwrap();
+        let more: Vec<i64> = photos.into_iter().filter(|p| !again.contains(p)).collect();
+        again.extend(more);
+        self.again_first.store(true, Ordering::SeqCst);
         self.newer.store(true, Ordering::SeqCst);
+        drop(again);
         self.kick();
     }
 
-    /// The photos to render again, from now on the ones being rendered.
-    fn take_again(&self) -> Vec<i64> {
-        std::mem::take(&mut *self.again.lock().unwrap())
+    /// Puts back, ahead of the others, the photos a look rendering again
+    /// ended before reaching.
+    fn put_back(&self, left: Vec<i64>) {
+        let mut again = self.again.lock().unwrap();
+        let rest: Vec<i64> = again.drain(..).filter(|p| !left.contains(p)).collect();
+        *again = left;
+        again.extend(rest);
+    }
+
+    /// The looks to make now, in order, each photos and whether they are
+    /// rendered again: those asked for last first. From now on these are the
+    /// ones being rendered.
+    fn looks(&self) -> [(Vec<i64>, bool); 2] {
+        let shown = self.take();
+        let again = std::mem::take(&mut *self.again.lock().unwrap());
+        if self.again_first.load(Ordering::SeqCst) {
+            [(again, true), (shown, false)]
+        } else {
+            [(shown, false), (again, true)]
+        }
     }
 
     /// The photos shown, from now on the ones being rendered.
@@ -404,27 +432,40 @@ fn render_worker(app: AppHandle, cat: Arc<Catalog>, q: Arc<RenderQueue>) {
             continue;
         }
         q.cancel.store(false, Ordering::SeqCst);
-        let (photos, again) = (q.take(), q.take_again());
-        if photos.is_empty() && again.is_empty() {
+        let looks = q.looks();
+        if looks.iter().all(|(photos, _)| photos.is_empty()) {
             continue;
         }
+        // Without an Argentum that can, nothing is rendered, nor kept to render again.
         let Ok(argentum) = renders::argentum(&cat) else { continue };
         let progress = |p: &renders::Progress| {
             let _ = app.emit("edits-progress", p);
         };
-        // Those asked to be rendered again first, then what the window shows.
-        let looks = [
-            (again, renders::Options { force: true, retry: true, ..Default::default() }),
-            (photos, renders::Options { retry, ..Default::default() }),
-        ];
-        for (photos, options) in looks {
-            if photos.is_empty() || q.cancel.load(Ordering::SeqCst) {
+        for (photos, again) in looks {
+            if photos.is_empty() {
                 continue;
             }
-            let options = renders::Options { photos: Some(photos), newer: Some(&q.newer), ..options };
-            if let Err(e) = renders::render_pending(&cat, &argentum, &options, &q.cancel, &progress) {
-                log::warn!("rendering edits failed: {e:#}");
-                let _ = app.emit("edits-progress", renders::Progress { finished: true, ..Default::default() });
+            // Stopped, or other photos shown: what is to render again waits its turn.
+            if q.cancel.load(Ordering::SeqCst) || q.newer.load(Ordering::SeqCst) {
+                if again {
+                    q.put_back(photos);
+                }
+                continue;
+            }
+            let options = renders::Options {
+                photos: Some(photos),
+                newer: Some(&q.newer),
+                force: again,
+                retry: retry || again,
+                ..Default::default()
+            };
+            match renders::render_pending(&cat, &argentum, &options, &q.cancel, &progress) {
+                Ok(report) if again => q.put_back(report.left),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("rendering edits failed: {e:#}");
+                    let _ = app.emit("edits-progress", renders::Progress { finished: true, ..Default::default() });
+                }
             }
         }
         retry = false;
@@ -1197,11 +1238,38 @@ mod tests {
         assert_eq!(q.take(), [1, 2]);
         q.again(None);
         assert!(q.newer.load(Ordering::SeqCst), "the look under way ends after its batch");
-        assert_eq!(q.take_again(), [1, 2], "the photos shown");
-        assert!(q.take_again().is_empty(), "once");
+        assert_eq!(q.looks(), [(vec![1, 2], true), (vec![1, 2], false)], "the photos shown, again first");
+        assert_eq!(q.looks()[0], (vec![], true), "once");
         q.again(Some(vec![7]));
-        assert_eq!(q.take_again(), [7]);
-        assert_eq!(q.take(), [1, 2], "what is shown is still rendered after");
+        assert_eq!(q.looks(), [(vec![7], true), (vec![1, 2], false)], "what is shown is still rendered after");
+    }
+
+    #[test]
+    fn render_again_on_a_folder_goes_on_after_the_viewer_steps_to_the_next_photo() {
+        let q = RenderQueue::default();
+        q.show(vec![1, 2, 3, 4, 5, 6]);
+        q.again(None);
+        assert_eq!(q.looks()[0], (vec![1, 2, 3, 4, 5, 6], true));
+        // The look rendering them again is under way when the viewer steps on:
+        // it ends after its batch (1, 2) and puts back what it didn't reach.
+        q.show(vec![4, 1, 2, 3, 5, 6]);
+        assert!(q.newer.load(Ordering::SeqCst));
+        q.put_back(vec![3, 4, 5, 6]);
+        assert_eq!(
+            q.looks(),
+            [(vec![4, 1, 2, 3, 5, 6], false), (vec![3, 4, 5, 6], true)],
+            "the photos shown now first, then the rest rendered again, none dropped"
+        );
+        // Asked again meanwhile: added, each once, and first again.
+        q.put_back(vec![5, 6]);
+        q.again(Some(vec![6, 8]));
+        assert_eq!(q.looks()[0], (vec![5, 6, 8], true));
+        // Stopped: kept until rendering starts again.
+        q.again(Some(vec![9]));
+        q.stop();
+        q.put_back(q.looks()[0].0.clone());
+        q.start();
+        assert_eq!(q.looks()[0], (vec![9], true));
     }
 
     #[test]
