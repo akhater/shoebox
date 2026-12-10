@@ -8,7 +8,9 @@
 
 use anyhow::{Context, Result, anyhow};
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use ort::environment::EnvironmentBuilder;
 use ort::session::Session;
+use ort::session::builder::SessionBuilder;
 use ort::tensor::TensorElementType;
 use ort::value::{Tensor, ValueType};
 use std::path::{Path, PathBuf};
@@ -42,12 +44,28 @@ pub fn runtime() -> Result<bool> {
     if !dll.is_file() {
         return Err(anyhow!(crate::models::RUNTIME_MISSING));
     }
-    ort::init_from(dll.to_string_lossy())
-        .with_name("Shoebox")
-        .commit()
-        .map_err(|e| anyhow!("Couldn't start the AI runtime: {e}"))?;
+    let made = environment(&dll).commit().map_err(|e| anyhow!("Couldn't start the AI runtime: {e}"))?;
+    if !made {
+        // Something made ort's default environment first, with telemetry on.
+        return Err(anyhow!("Couldn't start the AI runtime: it was started without Shoebox's settings"));
+    }
     *loaded = Some((dll, is_gpu));
     Ok(is_gpu)
+}
+
+/// How Shoebox's ONNX Runtime environment is made: the one place it is made.
+/// Microsoft's Windows builds of the runtime send usage telemetry unless the
+/// environment turns it off, and `ort` turns it on by default, so Shoebox
+/// turns it off (kept so by `ort_environment_is_made_with_telemetry_off`).
+fn environment(dll: &Path) -> EnvironmentBuilder {
+    ort::init_from(dll.to_string_lossy()).with_name("Shoebox").with_telemetry(false)
+}
+
+/// A session builder, only once the runtime is loaded: a session made before
+/// would make `ort`'s default environment, with telemetry on.
+fn builder() -> Result<SessionBuilder> {
+    runtime()?;
+    Ok(Session::builder()?)
 }
 
 /// The runtime library Shoebox has loaded (it can't be deleted until Shoebox
@@ -87,7 +105,7 @@ fn gpu_session(model: &Path) -> Result<Session> {
     #[cfg(windows)]
     {
         use ort::execution_providers::DirectMLExecutionProvider;
-        Ok(Session::builder()?
+        Ok(builder()?
             .with_parallel_execution(false)?
             .with_memory_pattern(false)?
             .with_execution_providers([DirectMLExecutionProvider::default().build().error_on_failure()])?
@@ -100,8 +118,8 @@ fn gpu_session(model: &Path) -> Result<Session> {
     }
 }
 
-fn cpu_session(model: &Path) -> Result<Session> {
-    Session::builder()?.commit_from_file(model).with_context(|| format!("loading {}", model.display()))
+pub(crate) fn cpu_session(model: &Path) -> Result<Session> {
+    builder()?.commit_from_file(model).with_context(|| format!("loading {}", model.display()))
 }
 
 /// One model's GPU check (`shoebox-cli gpu-check`).
@@ -409,6 +427,105 @@ fn normalize(mut v: Vec<f32>) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What in one source file could make an ONNX Runtime environment with
+    /// telemetry on: `ort`'s environment calls anywhere but [`environment`],
+    /// or a session builder anywhere but [`builder`], which loads the runtime
+    /// first.
+    fn telemetry_problems(file: &str, source: &str) -> Vec<String> {
+        const NOWHERE: &[&str] = &["ort::init(", "ort::init;", "get_environment", "with_telemetry(true)"];
+        const ONLY_HERE: &[&str] = &["init_from", "EnvironmentBuilder", "Session::builder", "SessionBuilder::new"];
+        let mut bad: Vec<String> =
+            NOWHERE.iter().filter(|w| source.contains(*w)).map(|w| format!("{file}: {w}")).collect();
+        if file != "src/ai.rs" {
+            for what in ONLY_HERE.iter().filter(|w| source.contains(*w)) {
+                bad.push(format!("{file}: {what}, outside ai.rs"));
+            }
+            for line in source.lines().map(str::trim).filter(|l| l.starts_with("use ort")) {
+                if line.contains("init") || line.contains("environment") {
+                    bad.push(format!("{file}: {line}"));
+                }
+            }
+        } else {
+            let mut once = |what: &str| {
+                let found: Vec<_> = source.match_indices(what).map(|(at, _)| at).collect();
+                if found.len() != 1 {
+                    bad.push(format!("ai.rs: {what} {} times, not once", found.len()));
+                }
+                found.first().copied()
+            };
+            let init = once("init_from(");
+            let session = once("Session::builder(");
+            if let Some(at) = init {
+                let statement = &source[at..source[at..].find(['}', ';']).map_or(source.len(), |end| at + end)];
+                if !statement.contains(".with_telemetry(false)") {
+                    bad.push("ai.rs: the environment is made without .with_telemetry(false)".into());
+                }
+            }
+            if let Some(at) = session {
+                let function = &source[source[..at].rfind("fn ").unwrap_or(0)..at];
+                if !function.contains("runtime()?") {
+                    bad.push("ai.rs: a session builder made before the runtime is loaded".into());
+                }
+            }
+        }
+        bad
+    }
+
+    /// Shoebox promises no telemetry: every ONNX Runtime environment it makes
+    /// has Microsoft's usage telemetry off, and none is made another way.
+    #[test]
+    fn ort_environment_is_made_with_telemetry_off() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        let mut dirs = vec![root.join("src"), root.join("tests")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 30, "the sources were found");
+        let mut bad = Vec::new();
+        for path in files {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let mut source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            if name == "src/ai.rs" {
+                // This module's tests name what they look for.
+                source = source.split("#[cfg(test)]\nmod tests").next().unwrap().to_string();
+            }
+            bad.extend(telemetry_problems(&name, &source));
+        }
+        assert!(bad.is_empty(), "ONNX Runtime could start with telemetry on:\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn telemetry_problems_are_found() {
+        let good = "fn environment(dll: &Path) -> EnvironmentBuilder {\n    ort::init_from(dll).with_name(\"Shoebox\").with_telemetry(false)\n}\nfn builder() -> Result<SessionBuilder> {\n    runtime()?;\n    Ok(Session::builder()?)\n}\n";
+        assert_eq!(telemetry_problems("src/ai.rs", good), Vec::<String>::new());
+        let on = good.replace(".with_telemetry(false)", "");
+        assert_eq!(telemetry_problems("src/ai.rs", &on).len(), 1, "telemetry left on");
+        let early = good.replace("    runtime()?;\n", "");
+        assert_eq!(telemetry_problems("src/ai.rs", &early).len(), 1, "a session before the runtime");
+        let twice = format!("{good}fn other() {{ ort::init_from(dll).commit(); }}\n");
+        assert!(!telemetry_problems("src/ai.rs", &twice).is_empty(), "a second environment");
+        for elsewhere in [
+            "let s = Session::builder()?.commit_from_file(p)?;",
+            "ort::init().commit()?;",
+            "use ort::{init, session::Session};",
+            "let env = ort::environment::get_environment()?;",
+        ] {
+            assert!(!telemetry_problems("src/faces.rs", elsewhere).is_empty(), "{elsewhere}");
+        }
+        assert_eq!(
+            telemetry_problems("src/faces.rs", "use ort::session::Session;\nlet out = s.run(x)?;"),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn answers_are_compared_by_how_far_apart_they_are() {
