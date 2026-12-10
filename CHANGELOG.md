@@ -4,6 +4,11 @@ Newest first. Same format and versioning as Argentum.
 
 ## 26.47.2 - unreleased
 
+### Fixed
+
+- **The AI runtime sends no telemetry.** Microsoft's Windows builds of ONNX
+  Runtime send usage data unless told not to; Shoebox now turns that off.
+
 ## 26.47.1 - 2026-11-17
 
 ### Fixed
