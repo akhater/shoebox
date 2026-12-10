@@ -3,7 +3,7 @@
 //!
 //! An edit changes its photo when it names something that always shows (a
 //! camera profile, masks, AI patches, an off-centre crop, a turn, a flip, a
-//! reshape, a lens correction), or else when the values a renderer is given
+//! reshape, a lens correction, Lens Blur, Relight or Fog), or else when the values a renderer is given
 //! for it differ from those given for an empty edit, compared bit for bit as
 //! 32-bit floats and integers.
 
@@ -131,6 +131,15 @@ fn shows_directly(edit: &Facts, eyes: &Eyes) -> bool {
         || float(edit.get("transformScale"), 100.0) != 100.0
         || corrects_built_in_lens(edit, eyes)
         || LENS_PARTS.iter().any(|part| corrects_lens_part(edit, eyes, part))
+        || draws_effect(edit, eyes)
+}
+
+/// Effects switched on with the boolean `true`; the Effects eye hides them.
+const EFFECT_SWITCHES: [&str; 3] = ["lensBlurEnabled", "relightEnabled", "fogEnabled"];
+
+/// Whether Lens Blur, Relight or Fog is on and shown.
+fn draws_effect(edit: &Facts, eyes: &Eyes) -> bool {
+    eyes.shown(Section::Effects) && EFFECT_SWITCHES.iter().any(|key| is_true(edit.get(key)))
 }
 
 fn crops_off_centre(crop: &Value) -> bool {
@@ -250,28 +259,82 @@ const DNG_STANDARD_CURVE: [[u32; 2]; 16] = [
     [0x437f0000, 0x437effff],
 ];
 
-/// A tone rendering's number; 0 for a name that is none.
+/// The number shared by the camera's own look (`cameraLook`) and the Fuji-ish
+/// looks (`fujiLook:` and a look's name).
+const CAMERA_LOOK: u32 = 5;
+
+/// The prefix of a Fuji-ish look's rendering name.
+const FUJI_LOOK: &str = "fujiLook:";
+
+/// The Fuji-ish looks that ship, by the name after `fujiLook:`.
+const SHIPPED_LOOKS: [&str; 20] = [
+    "Provia-ish",
+    "Velvia-ish",
+    "Astia-ish",
+    "Classic Chrome-ish",
+    "Pro Neg Hi-ish",
+    "Pro Neg Std-ish",
+    "Monochrome-ish",
+    "Monochrome +Ye-ish",
+    "Monochrome +R-ish",
+    "Monochrome +G-ish",
+    "Acros-ish",
+    "Acros +Ye-ish",
+    "Acros +R-ish",
+    "Acros +G-ish",
+    "Sepia-ish",
+    "Classic Neg-ish",
+    "Eterna-ish",
+    "Eterna Bleach Bypass-ish",
+    "Nostalgic Neg-ish",
+    "Reala Ace-ish",
+];
+
+/// A tone rendering's number; 0 for a name that is none. Every `fujiLook:`
+/// name numbers as the camera look, whether or not such a look ships.
 fn rendering(name: &str) -> u32 {
     match name {
         "baseCurve" => 1,
         "autoMatched" => 2,
         "dngStandard" => DNG_STANDARD,
         "linear" => 4,
+        "cameraLook" => CAMERA_LOOK,
+        _ if name.starts_with(FUJI_LOOK) => CAMERA_LOOK,
         _ => 0,
     }
 }
 
-/// The tone rendering of a RAW photo (DNG Standard unless named), none for any
-/// other photo.
-fn raw_rendering(edit: &Facts, is_raw: bool) -> u32 {
+/// The tone rendering a RAW photo's edit names (DNG Standard unless it names
+/// one), none for any other photo.
+fn named_rendering(edit: &Facts, is_raw: bool) -> u32 {
     if !is_raw {
         return 0;
     }
     edit.get("rawToneRendering").as_str().map_or(DNG_STANDARD, rendering)
 }
 
-/// A curve as a renderer holds it: its first 16 points, (0, 0) where a point
-/// is not two numbers, and how many points it had.
+/// Whether `name` is a Fuji-ish look that ships, which a renderer can draw
+/// without knowing the photo.
+fn is_shipped_look(name: &str) -> bool {
+    name.strip_prefix(FUJI_LOOK).is_some_and(|look| SHIPPED_LOOKS.contains(&look))
+}
+
+/// The tone rendering a renderer is given for a RAW photo, and whether it may
+/// use the edit's own `rawToneCurve`. `named`: the rendering the edit names.
+///
+/// A shipped Fuji-ish look is drawn as itself. The camera's own look, or a
+/// Fuji-ish look that does not ship, needs the photo to be drawn; without it
+/// the renderer is given DNG Standard with no curve of the edit's own.
+fn drawn_rendering(edit: &Facts, named: u32) -> (u32, bool) {
+    let drawable = edit.get("rawToneRendering").as_str().is_some_and(is_shipped_look);
+    match named {
+        CAMERA_LOOK if !drawable => (DNG_STANDARD, false),
+        _ => (named, true),
+    }
+}
+
+/// A curve as a renderer holds it: its points, thinned to at most 16, (0, 0)
+/// where a point is not two numbers, and how many points it kept.
 struct Curve {
     slots: [[f32; 2]; 16],
     len: usize,
@@ -286,28 +349,182 @@ impl Curve {
     };
 
     fn of(points: &[Value]) -> Self {
+        let kept: Vec<&Value> = if points.len() > MAX_POINTS {
+            let at: Vec<[f64; 2]> = points.iter().map(point).collect();
+            thin(&at).into_iter().map(|i| &points[i]).collect()
+        } else {
+            points.iter().collect()
+        };
         let mut slots = [[0.0; 2]; 16];
-        for (slot, point) in slots.iter_mut().zip(points) {
+        for (slot, point) in slots.iter_mut().zip(&kept) {
             if let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) {
                 *slot = [x as f32, y as f32];
             }
         }
-        Curve { slots, len: points.len() }
+        Curve { slots, len: kept.len() }
     }
 
     /// Whether the curve leaves tones as they are: a diagonal from (0, 0) to
-    /// (255, 255). Points past the 16th are read as the 16th.
+    /// (255, 255).
     fn is_straight(&self) -> bool {
-        let slot = |i: usize| self.slots[i.min(15)];
-        let [x0, y0] = slot(0);
-        let [xn, yn] = slot(self.len.wrapping_sub(1));
-        self.len >= 2
-            && (0..self.len.min(16)).all(|i| (slot(i)[0] - slot(i)[1]).abs() <= 0.5)
+        if self.len < 2 {
+            return false;
+        }
+        let points = &self.slots[..self.len];
+        let [x0, y0] = points[0];
+        let [xn, yn] = points[self.len - 1];
+        points.iter().all(|[x, y]| (x - y).abs() <= 0.5)
             && x0.abs() < 0.1
             && y0.abs() < 0.1
             && (xn - 255.0).abs() < 0.1
             && (yn - 255.0).abs() < 0.1
     }
+}
+
+// ---------------------------------------------------------------------------
+// Thinning a curve
+
+/// The most points a renderer holds of a curve.
+const MAX_POINTS: usize = 16;
+
+/// The most points a curve is thinned from; a longer one is first spread
+/// down to this many.
+const SPREAD: usize = 64;
+
+/// The last of the samples a curve is measured at, a quarter step apart from
+/// 0 to 255.
+const LAST_SAMPLE: usize = 1020;
+
+/// A curve point's x and y, (0, 0) when it is not two numbers.
+fn point(v: &Value) -> [f64; 2] {
+    match (v["x"].as_f64(), v["y"].as_f64()) {
+        (Some(x), Some(y)) => [x, y],
+        _ => [0.0, 0.0],
+    }
+}
+
+/// The points to keep of a curve of more than 16, as places in `points`, in
+/// order: at most 16 of them, chosen so the curve drawn through them stays as
+/// close as it can to the curve drawn through all.
+///
+/// A curve of more than 64 points is first spread down to 64 evenly placed
+/// ones. Then, while more than 16 are kept, the inner point whose removal
+/// moves the drawn curve least is removed, the earliest on a tie. A removal is
+/// measured against the original drawn curve, at the quarter-step samples
+/// between the points two before and two after it.
+///
+/// A point whose x lies past the last sample (255.25 or more) measures from
+/// the last sample; such curves are never written by the editor.
+fn thin(points: &[[f64; 2]]) -> Vec<usize> {
+    let spread = spread(points.len());
+    let p: Vec<[f64; 2]> = spread.iter().map(|&i| points[i]).collect();
+    let original: Vec<f64> = (0..=LAST_SAMPLE).map(|k| drawn(&p, sample(k))).collect();
+
+    let mut kept: Vec<usize> = (0..p.len()).collect();
+    while kept.len() > MAX_POINTS {
+        let mut best: Option<(usize, f64)> = None;
+        for at in 1..kept.len() - 1 {
+            let error = removal_error(&p, &kept, at, &original);
+            if best.is_none_or(|(_, least)| error < least) {
+                best = Some((at, error));
+            }
+        }
+        let (at, _) = best.expect("a curve of more than 16 points has inner points");
+        kept.remove(at);
+    }
+    kept.into_iter().map(|i| spread[i]).collect()
+}
+
+/// The x of sample `k`: a quarter step for each.
+fn sample(k: usize) -> f64 {
+    k as f64 / 4.0
+}
+
+/// How far the curve drawn through the `kept` points of `p` moves from the
+/// `original` samples when its `at`-th kept point is removed: the largest
+/// distance at the samples from the kept point two before it to the one two
+/// after (or the ends), a distance that is not a number aside.
+fn removal_error(p: &[[f64; 2]], kept: &[usize], at: usize, original: &[f64]) -> f64 {
+    let start = p[kept[at.saturating_sub(2)]][0];
+    let end = p[kept[(at + 2).min(kept.len() - 1)]][0];
+    let last = LAST_SAMPLE as i64;
+    let lo = ((start * 4.0).floor() as i64).clamp(0, last);
+    let hi = ((end * 4.0).ceil() as i64).min(last).max(lo);
+    let without: Vec<[f64; 2]> = kept.iter().enumerate().filter(|&(i, _)| i != at).map(|(_, &j)| p[j]).collect();
+    (lo as usize..=hi as usize)
+        .map(|k| (drawn(&without, sample(k)) - original[k]).abs())
+        .filter(|off| !off.is_nan())
+        .fold(0.0, f64::max)
+}
+
+/// The places of the points a curve of `n` points is thinned from: all of
+/// them, or 64 spread evenly from the first to the last.
+fn spread(n: usize) -> Vec<usize> {
+    if n <= SPREAD {
+        return (0..n).collect();
+    }
+    (0..SPREAD).map(|i| (i * (n - 1) + (SPREAD - 1) / 2) / (SPREAD - 1)).collect()
+}
+
+/// The curve through `q` as the editor draws it, at `x`: a smooth curve
+/// through the points, level where they turn back, flat beyond the first and
+/// last, kept to 0..=255.
+fn drawn(q: &[[f64; 2]], x: f64) -> f64 {
+    let m = q.len();
+    if m < 2 {
+        return x;
+    }
+    if x <= q[0][0] {
+        return q[0][1];
+    }
+    if x >= q[m - 1][0] {
+        return q[m - 1][1];
+    }
+    let Some(j) = (0..m - 1).find(|&j| x <= q[j + 1][0]) else {
+        return q[m - 1][1];
+    };
+    let a = q[j.saturating_sub(1)];
+    let b = q[j];
+    let d = q[j + 1];
+    let e = q[(j + 2).min(m - 1)];
+    let slope = |from: [f64; 2], to: [f64; 2]| (to[1] - from[1]) / (to[0] - from[0]).max(0.001);
+    let (s0, s1, s2) = (slope(a, b), slope(b, d), slope(d, e));
+
+    let mut tb = if j == 0 {
+        s1
+    } else if s0 * s1 <= 0.0 {
+        0.0
+    } else {
+        (s0 + s1) / 2.0
+    };
+    let mut td = if j + 1 == m - 1 {
+        s1
+    } else if s1 * s2 <= 0.0 {
+        0.0
+    } else {
+        (s1 + s2) / 2.0
+    };
+    if s1 != 0.0 {
+        let (ra, rb) = (tb / s1, td / s1);
+        let size = ra * ra + rb * rb;
+        if size > 9.0 {
+            let scale = 3.0 / size.sqrt();
+            tb *= scale;
+            td *= scale;
+        }
+    }
+
+    let h = d[0] - b[0];
+    if h <= 0.0 {
+        return b[1];
+    }
+    let t = (x - b[0]) / h;
+    let (t2, t3) = (t * t, t * t * t);
+    let value = (2.0 * t3 - 3.0 * t2 + 1.0) * b[1]
+        + (t3 - 2.0 * t2 + t) * tb * h
+        + (-2.0 * t3 + 3.0 * t2) * d[1]
+        + (t3 - t2) * td * h;
+    value.clamp(0.0, 255.0)
 }
 
 /// `v` as an array, empty when it is not one.
@@ -333,9 +550,9 @@ impl Rendered {
         r.flag(eyes.shown(Section::Basic) && white_balance_moved(edit));
         r.colour(edit, eyes);
         r.curves(edit, eyes);
-        let mode = raw_rendering(edit, is_raw);
-        r.raw_tone(edit, mode);
-        r.sharpening(edit, eyes, is_raw, mode);
+        let named = named_rendering(edit, is_raw);
+        r.raw_tone(edit, named);
+        r.sharpening(edit, eyes, is_raw, named);
         r.flag(eyes.shown(Section::Color) && is_true(&edit.get("agBlackWhite")["enabled"]));
         debug_assert_eq!(r.len, WORDS);
         r
@@ -429,9 +646,13 @@ impl Rendered {
         }
     }
 
-    /// The RAW tone rendering `mode` and its curve.
-    fn raw_tone(&mut self, edit: &Facts, mode: u32) {
+    /// The RAW tone rendering drawn for the `named` one, and its curve: the
+    /// edit's own `rawToneCurve` when its `rawToneCurveMode` is not a name or
+    /// names the drawn rendering, else none (DNG Standard then has its own).
+    fn raw_tone(&mut self, edit: &Facts, named: u32) {
+        let (mode, own_curve) = drawn_rendering(edit, named);
         let points: &[Value] = match edit.get("rawToneCurveMode").as_str() {
+            _ if !own_curve => &[],
             Some(name) if rendering(name) != mode => &[],
             _ => items(edit.get("rawToneCurve")),
         };
@@ -443,14 +664,17 @@ impl Rendered {
                 self.word(y);
             }
         } else {
-            self.word(if mode == 0 { 0 } else { points.len().min(16) as u32 });
-            self.points(&Curve::of(points).slots);
+            let curve = Curve::of(points);
+            self.word(if mode == 0 { 0 } else { curve.len as u32 });
+            self.points(&curve.slots);
         }
     }
 
-    /// Sharpening (`agSharpen`), behind the details eye. `mode`: the RAW tone
-    /// rendering.
-    fn sharpening(&mut self, edit: &Facts, eyes: &Eyes, is_raw: bool, mode: u32) {
+    /// Sharpening (`agSharpen`), behind the details eye. `named`: the RAW
+    /// tone rendering the edit names; a RAW in a Camera Raw style one (DNG
+    /// Standard, Linear, or a camera or Fuji-ish look) gets Camera Raw's
+    /// default sharpening.
+    fn sharpening(&mut self, edit: &Facts, eyes: &Eyes, is_raw: bool, named: u32) {
         let s = edit.get("agSharpen");
         let num =
             |key: &str, default: f32| s[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite()).unwrap_or(default);
@@ -463,7 +687,7 @@ impl Rendered {
             edit.get("agRestore")["captureRadius"].as_f64().map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0);
         let raw_like = is_raw || restored.is_some();
         let capture = raw_like && flag("capture", true);
-        let camera_raw = is_raw && matches!(mode, 3 | 4);
+        let camera_raw = is_raw && matches!(named, DNG_STANDARD | 4 | CAMERA_LOOK);
         let (amount, usm_radius) = if camera_raw { (25.0, 1.0) } else { (0.0, 2.0) };
 
         self.float(if capture { (num("captureAmount", 100.0) / 100.0).clamp(0.0, 1.0) } else { 0.0 });
@@ -650,7 +874,16 @@ mod shape {
         #[serde(default, rename = "ownWb")]
         own_wb: Option<OwnWhite>,
         #[serde(default)]
+        grain: Option<Grain>,
+        #[serde(default)]
         before: Before,
+    }
+
+    /// The look's grain: whether it is on, and how much.
+    #[derive(Deserialize)]
+    struct Grain {
+        on: bool,
+        amount: f64,
     }
 
     #[derive(Deserialize)]
@@ -689,11 +922,228 @@ mod shape {
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
     #[test]
     fn an_empty_edit_renders_as_untouched() {
         let empty = Facts { object: true, ..Facts::default() };
         for is_raw in [false, true] {
             assert_eq!(kind(&empty, is_raw), Kind::None);
         }
+    }
+
+    /// The mark of a sidecar holding only the edit `edit`.
+    fn mark(edit: Value, is_raw: bool) -> Kind {
+        let sidecar = json!({ "adjustments": edit }).to_string();
+        crate::status(sidecar.as_bytes(), is_raw).expect("reads").kind
+    }
+
+    #[test]
+    fn lens_blur_relight_and_fog_are_edits_while_effects_show() {
+        for key in EFFECT_SWITCHES {
+            for is_raw in [false, true] {
+                assert_eq!(mark(json!({ key: true }), is_raw), Kind::Edit, "{key}");
+                let hidden = json!({ key: true, "sectionVisibility": { "effects": false } });
+                assert_eq!(mark(hidden, is_raw), Kind::None, "{key}");
+                let other_eye = json!({ key: true, "sectionVisibility": { "effects": "false", "basic": false } });
+                assert_eq!(mark(other_eye, is_raw), Kind::Edit, "{key}");
+                for off in [json!(false), json!(null), json!(1), json!("true")] {
+                    assert_eq!(mark(json!({ key: off }), is_raw), Kind::None, "{key}: {off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lens_blur_with_a_provider_look_is_film() {
+        let edit = json!({
+            "lensBlurEnabled": true,
+            "lutPath": "provider-look",
+            "agProviderLook": { "camera": "cam1", "look": "abc" },
+        });
+        assert_eq!(mark(edit, true), Kind::Film);
+    }
+
+    #[test]
+    fn a_provider_look_reads_only_with_a_grain_that_reads() {
+        let look = |grain: Value| {
+            let record = json!({ "camera": "cam1", "look": "abc", "grain": grain });
+            mark(json!({ "lutPath": "provider-look", "agProviderLook": record }), true)
+        };
+        // Without one: as before.
+        let without = json!({ "camera": "cam1", "look": "abc" });
+        assert_eq!(mark(json!({ "lutPath": "provider-look", "agProviderLook": without }), true), Kind::Film);
+        let film = [
+            json!(null),
+            json!({ "on": true, "amount": 30 }),
+            json!({ "on": false, "amount": -1.5e300, "size": "big" }),
+            json!([true, 0]),
+        ];
+        for grain in film {
+            assert_eq!(look(grain.clone()), Kind::Film, "{grain}");
+        }
+        let not_read = [
+            json!("on"),
+            json!(30),
+            json!(true),
+            json!([]),
+            json!([true]),
+            json!([true, 1, 2]),
+            json!([1, true]),
+            json!({ "on": 1, "amount": 30 }),
+            json!({ "on": true }),
+            json!({ "on": true, "amount": null }),
+            json!({ "on": true, "amount": "30" }),
+        ];
+        for grain in not_read {
+            assert_eq!(look(grain.clone()), Kind::Edit, "{grain}");
+        }
+
+        let array = |record: Value| mark(json!({ "lutPath": "provider-look", "agProviderLook": record }), true);
+        assert_eq!(array(json!(["c", "l", {}, null, null])), Kind::Film);
+        assert_eq!(array(json!(["c", "l", {}, null, [true, 1], {}])), Kind::Film);
+        assert_eq!(array(json!(["c", "l", {}, null, [null, null, null]])), Kind::Edit);
+        assert_eq!(array(json!(["c", "l", {}, null, []])), Kind::Edit);
+        assert_eq!(array(json!(["c", "l", {}, null, null, {}, null])), Kind::Edit);
+    }
+
+    #[test]
+    fn rendering_names_number_as_before_plus_the_camera_looks() {
+        assert_eq!(rendering("baseCurve"), 1);
+        assert_eq!(rendering("linear"), 4);
+        assert_eq!(rendering("cameraLook"), CAMERA_LOOK);
+        assert_eq!(rendering("fujiLook:"), CAMERA_LOOK);
+        assert_eq!(rendering("fujiLook:Nope"), CAMERA_LOOK);
+        assert_eq!(rendering("fujiLook:Provia-ish"), CAMERA_LOOK);
+        assert_eq!(rendering("FujiLook:Provia-ish"), 0);
+        assert_eq!(rendering("CameraLook"), 0);
+        assert_eq!(rendering("default"), 0);
+    }
+
+    #[test]
+    fn the_camera_look_on_a_raw_draws_as_dng_standard_without_the_edits_curve() {
+        let curve = json!([{ "x": 0, "y": 20 }, { "x": 255, "y": 230 }]);
+        for name in ["cameraLook", "fujiLook:Nope", "fujiLook:", "fujiLook:provia-ish"] {
+            assert_eq!(mark(json!({ "rawToneRendering": name }), true), Kind::None, "{name}");
+            for mode in [json!(null), json!(name), json!("dngStandard")] {
+                let edit = json!({ "rawToneRendering": name, "rawToneCurve": curve, "rawToneCurveMode": mode });
+                assert_eq!(mark(edit, true), Kind::None, "{name}, mode {mode}");
+            }
+            // Everything else in the edit still counts.
+            assert_eq!(mark(json!({ "rawToneRendering": name, "exposure": 0.5 }), true), Kind::Edit, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_shipped_fuji_look_on_a_raw_is_an_edit() {
+        for look in SHIPPED_LOOKS {
+            let name = format!("{FUJI_LOOK}{look}");
+            assert_eq!(mark(json!({ "rawToneRendering": name }), true), Kind::Edit, "{name}");
+            assert_eq!(mark(json!({ "rawToneRendering": name }), false), Kind::None, "{name}");
+        }
+        assert_eq!(mark(json!({ "rawToneRendering": "fujiLook:Classic Chrome-ish" }), true), Kind::Edit);
+        assert_eq!(mark(json!({ "rawToneRendering": "fujiLook:Classic Chrome-ish" }), false), Kind::None);
+    }
+
+    #[test]
+    fn a_curve_mode_naming_a_camera_look_drops_the_curve_elsewhere() {
+        let curve = json!([{ "x": 0, "y": 20 }, { "x": 255, "y": 230 }]);
+        assert_eq!(mark(json!({ "rawToneCurve": curve }), false), Kind::Edit);
+        for mode in ["cameraLook", "fujiLook:Provia-ish", "fujiLook:Nope"] {
+            let edit = json!({ "rawToneCurve": curve, "rawToneCurveMode": mode });
+            assert_eq!(mark(edit.clone(), false), Kind::None, "{mode}");
+            // A RAW in an unknown rendering is edited anyway; the curve adds nothing.
+            let without = json!({ "rawToneRendering": "default" });
+            let with = json!({ "rawToneCurve": curve, "rawToneCurveMode": mode, "rawToneRendering": "default" });
+            assert!(renders(with, true) == renders(without, true), "{mode}");
+        }
+    }
+
+    /// What a renderer is given for the edit `edit`.
+    fn renders(edit: Value, is_raw: bool) -> Rendered {
+        let sidecar = json!({ "adjustments": edit }).to_string();
+        let facts = crate::read::edit(sidecar.as_bytes()).expect("reads").facts;
+        Rendered::of(&facts, &Eyes::of(&facts), is_raw)
+    }
+
+    #[test]
+    fn camera_raw_sharpening_follows_the_named_rendering() {
+        // Drawn as DNG Standard, so only the default sharpening could tell
+        // these from an empty edit: they get Camera Raw's, as it does.
+        for name in ["cameraLook", "fujiLook:Nope"] {
+            let sidecar = json!({ "adjustments": { "rawToneRendering": name } }).to_string();
+            let facts = crate::read::edit(sidecar.as_bytes()).expect("reads").facts;
+            let mut sharpening = Rendered { words: [0; WORDS], len: 0 };
+            sharpening.sharpening(&facts, &Eyes::of(&facts), true, named_rendering(&facts, true));
+            let mut camera_raw = Rendered { words: [0; WORDS], len: 0 };
+            camera_raw.sharpening(&facts, &Eyes::of(&facts), true, DNG_STANDARD);
+            assert!(sharpening == camera_raw, "{name}");
+        }
+    }
+
+    /// A zigzag of 16 points across the whole range.
+    fn zigzag() -> Vec<[f64; 2]> {
+        (0..16).map(|i| [f64::from(i) * 17.0, if i % 2 == 0 { 60.0 } else { 200.0 }]).collect()
+    }
+
+    #[test]
+    fn a_point_on_the_drawn_curve_is_the_one_thinned_away() {
+        let mut points = zigzag();
+        let x = 5.5 * 17.0;
+        points.insert(6, [x, drawn(&zigzag(), x)]);
+        let kept = thin(&points);
+        assert_eq!(kept, (0..17).filter(|&i| i != 6).collect::<Vec<_>>());
+
+        let json: Vec<Value> = points.iter().map(|[x, y]| json!({ "x": x, "y": y })).collect();
+        let thinned = Curve::of(&json);
+        let original: Vec<Value> = zigzag().iter().map(|[x, y]| json!({ "x": x, "y": y })).collect();
+        let sixteen = Curve::of(&original);
+        assert_eq!((thinned.len, thinned.slots), (sixteen.len, sixteen.slots));
+    }
+
+    #[test]
+    fn a_long_curve_is_spread_to_64_then_thinned_to_16() {
+        let spread = spread(100);
+        assert_eq!(spread.len(), SPREAD);
+        assert_eq!((spread[0], spread[1], spread[63]), (0, 2, 99));
+        assert!(spread.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(super::spread(40), (0..40).collect::<Vec<_>>());
+
+        let points: Vec<[f64; 2]> =
+            (0..100).map(|i| f64::from(i) * 255.0 / 99.0).map(|x| [x, 255.0 * (x / 255.0).powf(0.6)]).collect();
+        let kept = thin(&points);
+        assert_eq!(kept.len(), MAX_POINTS);
+        assert_eq!((kept[0], kept[15]), (0, 99));
+        assert!(kept.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_short_curve_is_kept_whole() {
+        let json: Vec<Value> = zigzag().iter().map(|[x, y]| json!({ "x": x, "y": y })).collect();
+        let curve = Curve::of(&json);
+        assert_eq!(curve.len, 16);
+        assert_eq!(curve.slots[15], [255.0, 200.0]);
+    }
+
+    #[test]
+    fn a_damaged_curve_past_the_last_sample_does_not_panic() {
+        let points: Vec<[f64; 2]> = (0..20).map(|i| [300.0 + f64::from(i), 10.0]).collect();
+        assert_eq!(thin(&points).len(), MAX_POINTS);
+        let mixed: Vec<[f64; 2]> = (0..30).map(|i| [if i % 3 == 0 { 1e300 } else { -5.0 }, f64::from(i)]).collect();
+        assert_eq!(thin(&mixed).len(), MAX_POINTS);
+        let edit = json!({ "curves": { "luma": (0..40).map(|i| json!({ "x": 255.25 + f64::from(i), "y": 1 })).collect::<Vec<_>>() } });
+        assert_eq!(mark(edit, true), Kind::Edit);
+    }
+
+    #[test]
+    fn the_drawn_curve_passes_through_its_points_and_is_flat_beyond() {
+        let points = zigzag();
+        for [x, y] in &points {
+            assert!((drawn(&points, *x) - y).abs() < 1e-9);
+        }
+        assert_eq!(drawn(&points, -3.0), 60.0);
+        assert_eq!(drawn(&points[..1], 7.0), 7.0);
+        let line = [[0.0, 0.0], [255.0, 255.0]];
+        assert!((drawn(&line, 100.0) - 100.0).abs() < 1e-9);
     }
 }
