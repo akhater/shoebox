@@ -8,6 +8,7 @@ import {
   ImageOff,
   Layers,
   LockKeyhole,
+  RefreshCw,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -50,7 +51,7 @@ import {
 } from "../api";
 import { FILE_MANAGER } from "../paths";
 import { useRemembered } from "../remembered";
-import { EditMark, editLine, editedVersions, renderLine } from "./EditMark";
+import { cantRender, EditMark, editLine, editedVersions, renderLine } from "./EditMark";
 import { FocusIcon, FocusPoints, FocusSummary, hasFocusPoints } from "./FocusPoints";
 import { TagEditor } from "./Tags";
 import { TurnControl, turnedStyle, usePreviewHandlers } from "./TurnControl";
@@ -451,8 +452,22 @@ export function Viewer({
       live = false;
     };
   }, [waits]);
+  // Render again: this photo's edits, made anew by Argentum (an update may draw them differently).
+  const renderAgain = () =>
+    act(
+      api.editRendering().then(async (r) => {
+        const why = cantRender(r);
+        if (why) {
+          setRendering(r);
+          setHint(why);
+          return;
+        }
+        await api.renderEditsAgain([id]);
+        setHint("Argentum is rendering this photo's edits again: the new pictures show as they land.");
+      }),
+    );
   const picture =
-    chosen === null ? originalUrl(id, rev) : chosen && shownVersion ? editedUrl(id, shownVersion) : previewUrl(id, rev);
+    chosen === null ? originalUrl(id, rev) : chosen && shownVersion ? editedUrl(id, shownVersion, rev) : previewUrl(id, rev);
   // Back and forth between the photo's own pictures and its edit (\).
   const toggleEdited = () => {
     if (!versions.length) return;
@@ -894,7 +909,16 @@ export function Viewer({
                   {(f.edits?.length ?? 0) > 0 && (
                     <div className="loc-edit" title="Argentum keeps its edits beside this copy">
                       <EditMark film={f.edits!.some((x) => x.film)} size={14} />
-                      {editLine(f.edits!)}
+                      <span className="grow">{editLine(f.edits!)}</span>
+                      {f.state === "online" && f.edits!.some((x) => x.version != null || x.error != null) && (
+                        <button
+                          className="btn small ghost"
+                          onClick={renderAgain}
+                          title="Have Argentum render this photo's edits again, as it draws them now (after an Argentum update, say)"
+                        >
+                          <RefreshCw size={13} /> Render again
+                        </button>
+                      )}
                     </div>
                   )}
                   {note && (

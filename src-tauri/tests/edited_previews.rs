@@ -482,3 +482,183 @@ fn edited_pictures_follow_the_preview_settings_as_the_photos_own_do() {
     assert!(rev(&cat, p) > before, "the window asks for the new pictures");
     assert_eq!(render(&cat, false), Report::default(), "made once");
 }
+
+/// Renders as Argentum build `build` would.
+fn render_by(cat: &Catalog, build: &str, options: Options) -> Report {
+    let argentum = argentum("new").as_build(build);
+    renders::render_pending(cat, &argentum, &options, &AtomicBool::new(false), &|_| {}).unwrap()
+}
+
+/// An edit marked with the rule it renders by, at the top of the photo's own sidecar.
+fn marked(rule: &str) -> String {
+    format!(r#"{{"version":1,"rating":0,"adjustments":{{"exposure":0.5}},"agHighlights":"{rule}"}}"#)
+}
+
+/// A photo's own sidecar holding a rating and a rule mark, no edit.
+fn rated(rule: &str) -> String {
+    format!(r#"{{"version":1,"rating":3,"adjustments":{{}},"agHighlights":"{rule}"}}"#)
+}
+
+fn made_at(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn an_argentum_update_renders_again_only_the_copies_of_photos_without_a_sidecar_of_their_own() {
+    let w = World::new("render-rule-update");
+    w.write("IMG_0.JPG.agdata", &marked("pull"));
+    w.write("IMG_0.JPG.a1b2c3.agdata", EDIT_2);
+    w.write("IMG_1.JPG.d4e5f6.agdata", EDIT);
+    w.write("IMG_2.JPG.agdata", EDIT);
+    let cat = w.open(true);
+    scan(&cat);
+    let (a, b) = (photo(&cat, "IMG_0.JPG"), photo(&cat, "IMG_1.JPG"));
+    assert_eq!(render_by(&cat, "build-1", Options::default()).rendered, 4);
+    assert_eq!(render_by(&cat, "build-1", Options::default()), Report::default(), "the same Argentum: nothing");
+    let (copy, own) = (shown(&cat, b, Picture::Preview), shown(&cat, a, Picture::Preview));
+    let (copy_at, own_at, rev_b) = (made_at(&copy), made_at(&own), rev(&cat, b));
+    tick();
+
+    let r = render_by(&cat, "build-2", Options::default());
+    assert_eq!((r.started, r.rendered, r.failed), (1, 1, 0), "only IMG_1's copy: its rule is Argentum's newest");
+    assert_eq!(shown(&cat, b, Picture::Preview), copy, "the same edit keeps its name");
+    assert!(made_at(&copy) > copy_at, "made again");
+    assert!(rev(&cat, b) > rev_b, "the window asks for the new pictures");
+    assert_eq!(made_at(&own), own_at, "an edit's rule is its photo's mark: kept");
+    assert_eq!(render_by(&cat, "build-2", Options::default()), Report::default(), "made once");
+}
+
+#[test]
+fn a_new_rule_mark_on_the_photo_renders_its_edits_again() {
+    let w = World::new("render-rule-mark");
+    w.write("IMG_0.JPG.agdata", &marked("pull"));
+    w.write("IMG_0.JPG.a1b2c3.agdata", EDIT_2);
+    let cat = w.open(true);
+    scan(&cat);
+    assert_eq!(render_by(&cat, "build-1", Options::default()).rendered, 2);
+    tick();
+    // The same edit under another rule (a sidecar put back from elsewhere).
+    w.write("IMG_0.JPG.agdata", &marked("pull-shadows"));
+    scan(&cat);
+    let r = render_by(&cat, "build-1", Options::default());
+    assert_eq!(r.rendered, 2, "the photo's edit and its copy's both follow its mark");
+    assert_eq!(render_by(&cat, "build-2", Options::default()), Report::default(), "and keep it through an update");
+}
+
+#[test]
+fn a_photo_given_a_sidecar_of_its_own_fixes_its_copys_rule() {
+    let w = World::new("render-rule-own");
+    w.write("IMG_0.JPG.a1b2c3.agdata", EDIT_2);
+    let cat = w.open(true);
+    scan(&cat);
+    let p = photo(&cat, "IMG_0.JPG");
+    assert_eq!(render_by(&cat, "build-1", Options::default()).rendered, 1);
+    tick();
+    // Rated in Argentum: its own sidecar, stamped with the rule the copy was shown by.
+    w.write("IMG_0.JPG.agdata", &rated("pull-shadows"));
+    scan(&cat);
+    assert_eq!(render_by(&cat, "build-1", Options::default()).rendered, 1, "its rule is the mark's now");
+    assert_eq!(render_by(&cat, "build-2", Options::default()), Report::default(), "an update leaves it");
+    tick();
+    // The rating taken off: no sidecar of its own, the newest rule again.
+    std::fs::remove_file(w.photos().join("IMG_0.JPG.agdata")).unwrap();
+    scan(&cat);
+    assert_eq!(render_by(&cat, "build-2", Options::default()).rendered, 1);
+    assert!(edits(&cat, p)[0].version.is_some());
+}
+
+#[test]
+fn renders_made_before_renders_kept_their_rule_are_kept_unless_argentum_chose_it() {
+    let w = World::new("render-rule-before");
+    w.write("IMG_0.JPG.agdata", &marked("pull"));
+    w.write("IMG_1.JPG.agdata", EDIT);
+    w.write("IMG_2.JPG.d4e5f6.agdata", EDIT);
+    let cat = w.open(true);
+    scan(&cat);
+    assert_eq!(render_by(&cat, "build-1", Options::default()).rendered, 3);
+    // As a catalog from before keeps them: no rule recorded, no mark read.
+    cat.db().execute_batch("UPDATE edits SET rendered_rule = NULL, rule_mark = NULL").unwrap();
+    let r = render_by(&cat, "build-1", Options::default());
+    assert_eq!(r.rendered, 1, "only the copy of the photo with no sidecar: which Argentum made it isn't known");
+    let unknown: i64 =
+        cat.db().query_row("SELECT COUNT(*) FROM edits WHERE rendered_rule IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(unknown, 2, "a mark not read yet stays not known");
+    assert_eq!(render_by(&cat, "build-1", Options::default()), Report::default());
+    // Read again (the sidecar rewritten): the rule it had is recorded, nothing rendered.
+    tick();
+    w.write("IMG_0.JPG.agdata", &format!("{} ", marked("pull")));
+    scan(&cat);
+    assert_eq!(render_by(&cat, "build-1", Options::default()), Report::default());
+    let recorded: Option<String> = cat
+        .db()
+        .query_row(
+            "SELECT rendered_rule FROM edits e JOIN files f ON f.id = e.file_id WHERE f.name = 'IMG_0.JPG'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded.as_deref(), Some("mark:pull"));
+}
+
+#[test]
+fn render_again_remakes_the_edits_asked_for_even_when_kept_or_failed() {
+    let w = World::new("render-force");
+    w.write("IMG_0.JPG.agdata", EDIT);
+    w.write("IMG_0.JPG.a1b2c3.agdata", EDIT_2);
+    w.write("IMG_1.JPG.agdata", BROKEN);
+    w.write("IMG_2.JPG.agdata", EDIT);
+    let cat = w.open(true);
+    scan(&cat);
+    let (a, b, c) = (photo(&cat, "IMG_0.JPG"), photo(&cat, "IMG_1.JPG"), photo(&cat, "IMG_2.JPG"));
+    render(&cat, false);
+    let other = shown(&cat, c, Picture::Preview);
+    let (other_at, rev_a) = (made_at(&other), rev(&cat, a));
+    tick();
+    let again = Options { photos: Some(vec![a, b]), force: true, ..Options::default() };
+    let r = render_with(&cat, "new", again, &AtomicBool::new(false));
+    assert_eq!((r.rendered, r.failed), (2, 1), "both of IMG_0's edits, and IMG_1's tried again");
+    assert!(rev(&cat, a) > rev_a, "the window asks for the new pictures");
+    assert_eq!(made_at(&other), other_at, "a photo not asked for is left");
+    assert_eq!(render(&cat, false), Report::default(), "then kept as before");
+}
+
+#[test]
+fn an_argentum_build_is_told_by_its_programs_size_and_date() {
+    let dir = std::env::temp_dir().join("shoebox-edits-argentum-build");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("Argentum.exe");
+    std::fs::write(&program, b"one").unwrap();
+    let first = Exporter::new(&program).build().to_string();
+    assert_eq!(Exporter::new(&program).build(), first);
+    std::fs::write(&program, b"a newer one").unwrap();
+    assert_ne!(Exporter::new(&program).build(), first, "an update");
+    assert_eq!(Exporter::new(&dir.join("gone.exe")).build(), "unknown");
+}
+
+#[test]
+fn render_again_ended_by_other_photos_says_which_it_did_not_reach() {
+    let w = World::new("render-force-left");
+    for i in 0..4 {
+        w.write(&format!("IMG_{i}.JPG.agdata"), EDIT);
+    }
+    let cat = w.open(true);
+    scan(&cat);
+    let ids = ["IMG_0.JPG", "IMG_1.JPG", "IMG_2.JPG", "IMG_3.JPG"].map(|n| photo(&cat, n));
+    render(&cat, false);
+    // Render again on the folder; the viewer steps on as the first batch starts.
+    let newer = AtomicBool::new(false);
+    let again = Options {
+        photos: Some(vec![ids[2], ids[0], ids[3], ids[1]]),
+        force: true,
+        newer: Some(&newer),
+        ..Options::default()
+    };
+    let stepped = |_: &Progress| newer.store(true, Ordering::SeqCst);
+    let r = renders::render_pending(&cat, &argentum("new"), &again, &AtomicBool::new(false), &stepped).unwrap();
+    assert_eq!((r.started, r.rendered), (1, 2), "the batch under way finishes");
+    assert_eq!(r.left, [ids[3], ids[1]], "the rest, in the order asked, to be put back");
+    let rest = Options { photos: Some(r.left), force: true, ..Options::default() };
+    assert_eq!(render_with(&cat, "new", rest, &AtomicBool::new(false)).rendered, 2, "and rendered again after");
+    assert!(render(&cat, false).left.is_empty());
+}

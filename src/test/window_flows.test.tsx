@@ -2018,13 +2018,34 @@ describe("Argentum's marks", () => {
     expect(shown()).toMatch(/\/original\/101\?r=/);
     expect(viewer(host)).not.toBeNull(); // the switch doesn't close the viewer
     await key(viewer(host)!, "\\");
-    expect(shown()).toMatch(/\/edited\/101\/00000000000000aa$/);
+    expect(shown()).toMatch(/\/edited\/101\/00000000000000aa\?r=\d+$/);
     expect(picked()).toBe("Edited");
 
     // A photo not edited has nothing to switch.
     await key(viewer(host)!, "ArrowRight");
     await wait(100);
     expect(viewer(host)!.querySelector(".view-switch")).toBeNull();
+  });
+
+  test("a version rendered again under its own name is asked for again, not taken from the cache", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    be.rendered.set(101, "00000000000000aa");
+    const host = await renderApp();
+    await doubleClick(tile(host, 101));
+    await wait(100);
+    const shown = () => viewer(host)!.querySelector(".viewer-img")!.getAttribute("src")!;
+    await click(byText(viewer(host)!, ".view-switch button", "Original"));
+    await click(byText(viewer(host)!, ".view-switch button", "Edited"));
+    const before = shown();
+    expect(before).toMatch(/\/edited\/101\/00000000000000aa\?r=\d+$/);
+    const rev = Number(before.split("?r=")[1]);
+    // Argentum made it again (Render again, a new rule): same version, the photo's next revision.
+    await act(async () => {
+      await emit("edits-progress", { done: 1, total: 1, changed: 1, finished: false, photos: [{ id: 101, rev: rev + 1, w: 300, h: 200 }] });
+    });
+    await wait(50);
+    expect(shown()).toBe(before.replace(`?r=${rev}`, `?r=${rev + 1}`));
   });
 
   test("an edit Argentum hasn't rendered says why it doesn't show yet", async () => {
@@ -2060,6 +2081,46 @@ describe("Argentum's marks", () => {
     await wait(50);
     expect(asked("start_edit_renders")).toBe(1);
     expect(note().textContent).toBe("Argentum is rendering the edit…");
+  });
+
+  test("Render again in a photo's details has Argentum render its edits anew, or says why it can't", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    be.rendered.set(101, "00000000000000aa");
+    be.edited.set(102, 1); // not rendered yet: nothing to render again
+    const host = await renderApp();
+    await doubleClick(tile(host, 101));
+    await wait(100);
+    const again = () => be.calls.filter((c) => c.cmd === "render_edits_again").map((c) => c.args.photos);
+    await click(byText(viewer(host)!, ".loc-edit button", /Render again/));
+    await wait(50);
+    expect(again()).toEqual([[101]]);
+    expect(viewer(host)!.querySelector(".viewer-hint")!.textContent).toMatch(/^Argentum is rendering this photo's edits again/);
+
+    be.renders("outdated");
+    await click(byText(viewer(host)!, ".loc-edit button", /Render again/));
+    await wait(50);
+    expect(again(), "not asked of an Argentum that can't").toEqual([[101]]);
+    expect(viewer(host)!.querySelector(".viewer-hint")!.textContent).toMatch(/^Update Argentum to render edits/);
+
+    await key(viewer(host)!, "ArrowRight");
+    await wait(100);
+    expect(viewer(host)!.querySelector(".loc-edit")).toBeTruthy();
+    expect(viewer(host)!.querySelector(".loc-edit button")).toBeNull();
+  });
+
+  test("Render again in Settings has Argentum render the edited photos shown anew", async () => {
+    const be = fakeBackend();
+    be.edited.set(101, 1);
+    const host = await renderApp();
+    await click(byText(host, ".nav-item", /Settings/));
+    await wait(100);
+    const row = () => byText(host, ".modal.settings .argentum-update", /Render the edited photos shown again/);
+    await click(byText(row(), "button", "Render again"));
+    await wait(50);
+    expect(be.calls.filter((c) => c.cmd === "render_edits_again").map((c) => c.args.photos)).toEqual([null]);
+    const said = byText(host, ".modal.settings .argentum-update", /rendering the edited photos shown again/);
+    expect(byText(said, "button", "Render again").matches(":disabled")).toBe(true);
   });
 
   test("two copies of a photo, each with an edit of its own, are two versions told apart by disk", () => {

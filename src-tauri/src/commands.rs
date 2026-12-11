@@ -665,6 +665,14 @@ pub fn start_edit_renders(state: State<'_, AppState>) {
     state.renders.start();
 }
 
+/// Has Argentum render again the edits of `photos` (None: of the photos the
+/// window shows now: the viewer's, the view's), kept or failed, before
+/// anything else; each shows its new pictures as they land.
+#[tauri::command]
+pub fn render_edits_again(state: State<'_, AppState>, photos: Option<Vec<i64>>) {
+    state.renders.again(photos);
+}
+
 /// The Argentum photos open in, as Settings has it now.
 #[tauri::command]
 pub async fn argentum_found(chosen: String) -> Res<Option<String>> {

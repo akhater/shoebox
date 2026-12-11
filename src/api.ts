@@ -593,6 +593,9 @@ export const api = {
   /** Stops rendering edits until `startEditRenders` (or a restart): scans and plug-ins don't undo it. */
   cancelEditRenders: () => invoke<void>("cancel_edit_renders"),
   startEditRenders: () => invoke<void>("start_edit_renders"),
+  /** Has Argentum render again the edits of these photos (null: of the photos shown), even those
+   *  already rendered: after an Argentum update changed how they look, say. */
+  renderEditsAgain: (photos: number[] | null) => invoke<void>("render_edits_again", { photos }),
   /** What the window shows: these photos' edits are rendered (in this order), in place of those
    *  asked for before, and nothing else; `folder` (a source or a folder) has its sidecars read. */
   showEdits: (folder: Scope | null, photos: number[]) => invoke<void>("show_edits", { folder, photos }),
@@ -817,8 +820,10 @@ export const thumbUrl = (id: number, rev: number) => `${BASE}/thumb/${id}?r=${re
 export const previewUrl = (id: number, rev: number) => `${BASE}/preview/${id}?r=${rev}`;
 /** Thumbnails and previews of an edited photo are its edited ones; this is its own preview. */
 export const originalUrl = (id: number, rev: number) => `${BASE}/original/${id}?r=${rev}`;
-/** The preview of one edited version of a photo (`FileEdit.version`), unchanging. */
-export const editedUrl = (id: number, version: string) => `${BASE}/edited/${id}/${version}`;
+/** The preview of one edited version of a photo (`FileEdit.version`). `rev` is the photo's: a
+ *  version made again keeps its name (Render again, a new Argentum rule), and the photo gets a new
+ *  revision then, so the window asks for the new picture. */
+export const editedUrl = (id: number, version: string, rev: number) => `${BASE}/edited/${id}/${version}?r=${rev}`;
 /** The photo read from its original (disk plugged in) at this long edge; 0 = full size. `rev`
  *  is its preview's: a turned photo is asked for again, turned. */
 export const fullUrl = (id: number, long: number, rev: number) => `${BASE}/full/${id}?long=${long}&r=${rev}`;

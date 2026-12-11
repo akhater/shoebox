@@ -423,8 +423,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         let columns = if has_renders { "" } else { SCHEMA_V22 };
         conn.execute_batch(&format!("BEGIN; {columns} PRAGMA user_version = 22; COMMIT;"))?;
     }
+    if version < 23 {
+        // Safe to run again on a catalog that already has them (its version set back by hand).
+        let has_rules = conn.prepare("SELECT 1 FROM pragma_table_info('edits') WHERE name = 'rule_mark'")?.exists([])?;
+        let columns = if has_rules { "" } else { SCHEMA_V23 };
+        conn.execute_batch(&format!("BEGIN; {columns} PRAGMA user_version = 23; COMMIT;"))?;
+    }
     Ok(())
 }
+
+/// The rule Argentum renders an edit by (see renders.rs). `edits.rule_mark`:
+/// the rule mark at the top of a photo's own sidecar (`copy_id` ''), '' for
+/// none; NULL when not read since this column came (or a copy's sidecar).
+/// `rendered_rule`: the rule the `rendered` pictures were made by
+/// (`renders::Rule`); NULL for pictures made before.
+const SCHEMA_V23: &str = "ALTER TABLE edits ADD COLUMN rule_mark TEXT;
+     ALTER TABLE edits ADD COLUMN rendered_rule TEXT;";
 
 /// What Argentum's edits look like (see renders.rs). `edits.rendered`: the
 /// fingerprint of the edit its edited pictures were rendered from (shown

@@ -15,6 +15,16 @@
 //! what they show (promise 2). An edit undone or gone shows the photo's own
 //! pictures again. An edit Argentum can't render is tried again once it
 //! changes, or when asked ([`Options::retry`]: at each start, from the CLI).
+//! Any edit is rendered again when asked ([`Options::force`]).
+//!
+//! What a render looks like depends on the edit and on the rule Argentum
+//! renders it by ([`Rule`]): the rule mark at the top of the photo's own
+//! sidecar, which an edit keeps for good, or, for a virtual copy of a photo
+//! with no sidecar of its own, the newest rule of the Argentum that renders
+//! it, which can change with each of its releases. Each render keeps the rule
+//! it was made by (`edits.rendered_rule`); one made by another is made again
+//! when its photo is shown, as a new edit is. An Argentum update changes only
+//! the second kind.
 
 use crate::catalog::Catalog;
 use crate::db::FILE_PRESENT;
@@ -62,9 +72,13 @@ pub enum Picture {
 }
 
 /// What a look at the edits to render did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    /// The photos whose edits it ended before reaching (other photos asked
+    /// for, or a stop), in the order asked: still to render.
+    #[serde(skip)]
+    pub left: Vec<i64>,
     /// Times Argentum was started.
     pub started: u64,
     pub rendered: u64,
@@ -106,6 +120,9 @@ pub struct Options<'a> {
     pub folder: Option<(i64, String)>,
     /// Edits Argentum couldn't render are tried again too.
     pub retry: bool,
+    /// Every edit asked for is rendered again, those already rendered and
+    /// those that failed included.
+    pub force: bool,
     /// Set once other photos are asked for: the look ends after its batch under way.
     pub newer: Option<&'a AtomicBool>,
 }
@@ -119,30 +136,107 @@ fn is_version(v: &str) -> bool {
     v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The rule Argentum renders an edit by, as far as it shows from outside: the
+/// decode rule of the photo whose edit it is (the photo's own, or the photo a
+/// virtual copy is of). Argentum keeps it at the top of the photo's own
+/// sidecar, never in a copy's, and an edit never changes rule while its
+/// sidecar stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rule {
+    /// The photo has a sidecar of its own: the rule its mark names (`''` for
+    /// none, Argentum's oldest), whatever the Argentum. None: a sidecar read
+    /// before Shoebox kept its mark, the rule it names not known.
+    Mark(Option<String>),
+    /// The photo has no sidecar of its own (an edit only on a virtual copy):
+    /// the newest rule of the Argentum that renders it, known by its build
+    /// ([`Exporter::build`]).
+    Latest(String),
+}
+
+impl Rule {
+    /// The rule of an edit whose photo's own sidecar has the rule mark `own`
+    /// (None: it has no own sidecar), rendered by Argentum build `build`.
+    pub fn of(own: Option<Option<String>>, build: &str) -> Self {
+        match own {
+            Some(mark) => Rule::Mark(mark),
+            None => Rule::Latest(build.to_string()),
+        }
+    }
+
+    /// How a render made by this rule is recorded (`edits.rendered_rule`);
+    /// None when the rule isn't known.
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Rule::Mark(Some(mark)) => Some(format!("mark:{mark}")),
+            Rule::Mark(None) => None,
+            Rule::Latest(build) => Some(format!("latest:{build}")),
+        }
+    }
+
+    /// Whether a render recorded as made by `made` (None: before renders kept
+    /// their rule) is one made by this rule. A rule its photo's own sidecar
+    /// names takes those made before: that rule was the photo's then too. The
+    /// newest rule of an Argentum takes only its own renders.
+    pub fn made(&self, made: Option<&str>) -> bool {
+        match (self, made) {
+            (Rule::Latest(_), made) => made.is_some() && made == self.key().as_deref(),
+            (Rule::Mark(_), None) => true,
+            (Rule::Mark(Some(_)), made) => made == self.key().as_deref(),
+            (Rule::Mark(None), Some(made)) => made.starts_with("mark:"),
+        }
+    }
+}
+
+/// What tells one build of the Argentum program at `program` from another:
+/// its size and date. An update or a new install changes it.
+fn build_of(program: &Path) -> String {
+    match std::fs::metadata(program) {
+        Ok(md) => {
+            let at = md.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+            format!("{}-{}", md.len(), at.map_or(0, |d| d.as_nanos()))
+        }
+        Err(_) => "unknown".into(),
+    }
+}
+
 /// Argentum's headless export.
 pub struct Exporter {
     program: PathBuf,
     before: Vec<String>,
     /// How long it may take to start, then per photo, before it is stopped.
     limits: (Duration, Duration),
+    /// Which build of Argentum it is ([`build_of`]).
+    build: String,
 }
 
 impl Exporter {
     /// Argentum at `exe`, as [`crate::argentum::find`] gives it.
     pub fn new(exe: &Path) -> Self {
-        Self { program: crate::argentum::executable(exe), before: Vec::new(), limits: (START_LIMIT, PHOTO_LIMIT) }
+        let program = crate::argentum::executable(exe);
+        let build = build_of(&program);
+        Self { program, before: Vec::new(), limits: (START_LIMIT, PHOTO_LIMIT), build }
     }
 
     /// A program standing in for Argentum, started with `before` ahead of
     /// the arguments Argentum gets.
     pub fn wrapped(program: &Path, before: &[&str]) -> Self {
         let before = before.iter().map(|s| s.to_string()).collect();
-        Self { program: program.to_path_buf(), before, limits: (START_LIMIT, PHOTO_LIMIT) }
+        Self { program: program.to_path_buf(), before, limits: (START_LIMIT, PHOTO_LIMIT), build: build_of(program) }
     }
 
     /// Stopped after `start` and `per_photo` of its batch instead.
     pub fn limited(self, start: Duration, per_photo: Duration) -> Self {
         Self { limits: (start, per_photo), ..self }
+    }
+
+    /// Taken for build `build` of Argentum instead of its own.
+    pub fn as_build(self, build: &str) -> Self {
+        Self { build: build.to_string(), ..self }
+    }
+
+    /// Which build of Argentum it is: what the newest rule follows.
+    pub fn build(&self) -> &str {
+        &self.build
     }
 
     fn command(&self) -> Command {
@@ -359,6 +453,8 @@ struct Job {
     fingerprint: Vec<u8>,
     photo: i64,
     path: String,
+    /// The rule Argentum renders it by now.
+    rule: Rule,
 }
 
 impl Job {
@@ -376,46 +472,116 @@ impl Job {
     }
 }
 
-/// The edits to render, and how many wait for their disk.
-fn pending(cat: &Catalog, options: &Options, kept: &[(i64, String)]) -> Result<(Vec<Job>, u64)> {
-    type Row = (i64, String, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, String, String);
+/// A render made before renders kept their rule, known now to be by the rule
+/// it has: its file, copy and that rule (`Rule::key`).
+type Known = (i64, String, String);
+
+/// An edit as [`pending`] reads it.
+struct Row {
+    file_id: i64,
+    copy: String,
+    fingerprint: Vec<u8>,
+    rendered: Option<Vec<u8>>,
+    rendered_rule: Option<String>,
+    failed: Option<Vec<u8>>,
+    photo: i64,
+    volume: i64,
+    rel: String,
+    name: String,
+    /// The photo's own sidecar's rule mark: None when it has none.
+    own: Option<Option<String>>,
+}
+
+/// The edits to render, how many wait for their disk, and the renders made
+/// before renders kept their rule that are known now to be by the rule they
+/// have ([`Known`]).
+fn pending(
+    cat: &Catalog,
+    argentum: &Exporter,
+    options: &Options,
+    kept: &[(i64, String)],
+) -> Result<(Vec<Job>, u64, Vec<Known>)> {
+    // The photo's own sidecar beside each edit: one lookup by key.
     let rows: Vec<Row> = cat
         .read()?
         .prepare(&format!(
-            "SELECT e.file_id, e.copy_id, e.fingerprint, e.rendered, e.render_failed, f.photo_id, fo.volume_id,
-                    fo.rel_path, f.name
+            "SELECT e.file_id, e.copy_id, e.fingerprint, e.rendered, e.rendered_rule, e.render_failed, f.photo_id,
+                    fo.volume_id, fo.rel_path, f.name, o.file_id IS NOT NULL, o.rule_mark
                FROM edits e JOIN files f ON f.id = e.file_id JOIN folders fo ON fo.id = f.folder_id
+               LEFT JOIN edits o ON o.file_id = e.file_id AND o.copy_id = ''
               WHERE e.kind > 0 AND e.fingerprint IS NOT NULL AND f.state = {FILE_PRESENT}
                 AND f.photo_id IS NOT NULL"
         ))?
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            Ok(Row {
+                file_id: r.get(0)?,
+                copy: r.get(1)?,
+                fingerprint: r.get(2)?,
+                rendered: r.get(3)?,
+                rendered_rule: r.get(4)?,
+                failed: r.get(5)?,
+                photo: r.get(6)?,
+                volume: r.get(7)?,
+                rel: r.get(8)?,
+                name: r.get(9)?,
+                own: r.get::<_, bool>(10)?.then(|| r.get(11)).transpose()?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
     // Each photo asked for at its first place.
     let order: Option<HashMap<i64, usize>> =
         options.photos.as_ref().map(|p| p.iter().enumerate().rev().map(|(i, &id)| (id, i)).collect());
-    let (mut jobs, mut waiting) = (Vec::new(), 0);
-    for (file_id, copy, fingerprint, rendered, failed, photo, volume, rel, name) in rows {
-        let asked = order.as_ref().is_none_or(|o| o.contains_key(&photo))
-            && options.folder.as_ref().is_none_or(|(v, r)| *v == volume && *r == rel);
+    let (mut jobs, mut waiting, mut known) = (Vec::new(), 0, Vec::new());
+    for row in rows {
+        let asked = order.as_ref().is_none_or(|o| o.contains_key(&row.photo))
+            && options.folder.as_ref().is_none_or(|(v, r)| *v == row.volume && *r == row.rel);
         if !asked {
             continue;
         }
-        let there = fresh(cat, kept, photo, &version_of(&fingerprint));
-        let done = rendered.as_ref() == Some(&fingerprint) && there;
-        if done || (!options.retry && failed.as_ref() == Some(&fingerprint)) {
+        let rule = Rule::of(row.own, argentum.build());
+        let there = fresh(cat, kept, row.photo, &version_of(&row.fingerprint));
+        let done = row.rendered.as_ref() == Some(&row.fingerprint) && there && rule.made(row.rendered_rule.as_deref());
+        if done && !options.force {
+            if let (None, Some(key)) = (&row.rendered_rule, rule.key()) {
+                known.push((row.file_id, row.copy, key));
+            }
             continue;
         }
-        match cat.located(volume, &rel, &name) {
-            Ok(path) if Path::new(&path).is_file() => jobs.push(Job { file_id, copy, fingerprint, photo, path }),
+        if !options.retry && !options.force && row.failed.as_ref() == Some(&row.fingerprint) {
+            continue;
+        }
+        match cat.located(row.volume, &row.rel, &row.name) {
+            Ok(path) if Path::new(&path).is_file() => jobs.push(Job {
+                file_id: row.file_id,
+                copy: row.copy,
+                fingerprint: row.fingerprint,
+                photo: row.photo,
+                path,
+                rule,
+            }),
             _ => waiting += 1,
         }
     }
     if let Some(order) = &order {
         jobs.sort_by_key(|j| order[&j.photo]);
     }
-    Ok((jobs, waiting))
+    Ok((jobs, waiting, known))
+}
+
+/// Whether the kept pictures of `photo`'s edit `fingerprint` were made by
+/// `rule`, as the edits that show them recorded (any of them: another of the
+/// photo's files may have had them made again). Taken as made by it when none
+/// records them (a render cut short before it was recorded).
+fn made_by(cat: &Catalog, photo: i64, fingerprint: &[u8], rule: &Rule) -> Result<bool> {
+    let made: Vec<Option<String>> = cat
+        .read()?
+        .prepare_cached(
+            "SELECT e.rendered_rule FROM files f JOIN edits e ON e.file_id = f.id
+              WHERE f.photo_id = ?1 AND e.rendered = ?2",
+        )?
+        .query_map(params![photo, fingerprint], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(made.is_empty() || made.iter().any(|m| rule.made(m.as_deref())))
 }
 
 /// Whether version `version` of `photo` is kept (`kept`, see
@@ -450,10 +616,20 @@ pub fn render_pending(
     progress: &dyn Fn(&Progress),
 ) -> Result<Report> {
     let kept = cat.data.edited_versions();
-    let (jobs, waiting) = pending(cat, options, &kept)?;
+    let (jobs, waiting, known) = pending(cat, argentum, options, &kept)?;
+    if !known.is_empty() {
+        let db = cat.db();
+        for (file_id, copy, rule) in &known {
+            db.execute(
+                "UPDATE edits SET rendered_rule = ?3 WHERE file_id = ?1 AND copy_id = ?2 AND rendered_rule IS NULL",
+                params![file_id, copy, rule],
+            )?;
+        }
+    }
     let mut report = Report { waiting, ..Report::default() };
     // One render per photo and edit, whichever of its files has it, in the
-    // order asked; one already kept (another file's, a render cut short) needs none.
+    // order asked; one already kept by the same rule (another file's, a
+    // render cut short) needs none, unless asked to be made again.
     let mut groups: Vec<Vec<Job>> = Vec::new();
     let mut at_group: HashMap<(i64, String), usize> = HashMap::new();
     for job in jobs {
@@ -463,8 +639,13 @@ pub fn render_pending(
         });
         groups[i].push(job);
     }
-    let (ready, todo): (Vec<_>, Vec<_>) =
-        groups.into_iter().partition(|g| fresh(cat, &kept, g[0].photo, &g[0].version()));
+    let (mut ready, mut todo) = (Vec::new(), Vec::new());
+    for g in groups {
+        let kept_already = !options.force
+            && fresh(cat, &kept, g[0].photo, &g[0].version())
+            && made_by(cat, g[0].photo, &g[0].fingerprint, &g[0].rule)?;
+        if kept_already { ready.push(g) } else { todo.push(g) }
+    }
     for group in &ready {
         rendered(cat, group)?;
     }
@@ -472,8 +653,9 @@ pub fn render_pending(
     at.photos = settle_photos(cat, ready.iter().map(|g| g[0].photo), &[])?;
     report.changed += at.photos.len() as u64;
     let newer = || options.newer.is_some_and(|n| n.load(Ordering::SeqCst));
-    for batch in todo.chunks(BATCH) {
+    for (n, batch) in todo.chunks(BATCH).enumerate() {
         if cancel.load(Ordering::Relaxed) || newer() {
+            report.left = unreached(&todo[n * BATCH..]);
             break;
         }
         at.changed = report.changed;
@@ -486,6 +668,12 @@ pub fn render_pending(
         let shown = settle_photos(cat, batch.iter().map(|group| group[0].photo), &made)?;
         report.changed += shown.len() as u64;
         at.photos.extend(shown);
+        if cancel.load(Ordering::Relaxed) {
+            // Stopped under way: what this batch didn't make is left too.
+            let after = todo.get((n + 1) * BATCH..).unwrap_or_default();
+            report.left = unreached(batch.iter().filter(|g| !made.contains(&g[0].photo)).chain(after));
+            break;
+        }
     }
     let tidied = tidy(cat)?;
     report.changed += tidied.len() as u64;
@@ -493,6 +681,12 @@ pub fn render_pending(
     at.changed = report.changed;
     progress(&Progress { finished: true, ..at });
     Ok(report)
+}
+
+/// The photos of `groups`, each once, in their order.
+fn unreached<'a>(groups: impl IntoIterator<Item = &'a Vec<Job>>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    groups.into_iter().map(|g| g[0].photo).filter(|p| seen.insert(*p)).collect()
 }
 
 /// Has Argentum render one batch, in a folder of Shoebox's own. Each picture
@@ -590,13 +784,17 @@ fn store(cat: &Catalog, group: &[Job], file: &Path) -> Result<()> {
     rendered(cat, group)
 }
 
+/// Records the edits of `group` as rendered, each by its rule. The files of
+/// one photo holding the same edit share its pictures: when their rules
+/// differ (one has a sidecar of its own, another not), the pictures are the
+/// first's, and each is taken as rendered until its rule or edit changes.
 fn rendered(cat: &Catalog, group: &[Job]) -> Result<()> {
     let db = cat.db();
     for j in group {
         db.execute(
-            "UPDATE edits SET rendered = ?3, render_failed = NULL, render_error = NULL
+            "UPDATE edits SET rendered = ?3, rendered_rule = ?4, render_failed = NULL, render_error = NULL
               WHERE file_id = ?1 AND copy_id = ?2",
-            params![j.file_id, j.copy, j.fingerprint],
+            params![j.file_id, j.copy, j.fingerprint, j.rule.key()],
         )?;
     }
     Ok(())
@@ -732,5 +930,42 @@ mod tests {
         for bad in ["", "0123456789abcde", "../../../etc/pa", "0123456789abcdeg"] {
             assert!(!is_version(bad), "{bad}");
         }
+    }
+
+    fn mark(word: &str) -> Rule {
+        Rule::of(Some(Some(word.to_string())), "build-1")
+    }
+
+    #[test]
+    fn an_edit_whose_photo_has_its_own_sidecar_follows_its_mark_whatever_the_argentum() {
+        let rule = mark("pull-shadows");
+        assert_eq!(rule, Rule::of(Some(Some("pull-shadows".into())), "build-2"), "an update changes nothing");
+        assert_eq!(rule.key().as_deref(), Some("mark:pull-shadows"));
+        assert!(rule.made(Some("mark:pull-shadows")));
+        assert!(rule.made(None), "a render from before renders kept their rule: the mark was the photo's then too");
+        assert!(!rule.made(Some("mark:pull")), "another mark: made again");
+        assert!(!rule.made(Some("latest:build-1")), "made while the photo had no sidecar of its own");
+        // No mark: Argentum's oldest rule, a rule of its own.
+        let none = mark("");
+        assert_eq!(none.key().as_deref(), Some("mark:"));
+        assert!(!none.made(Some("mark:pull")) && !rule.made(Some("mark:")));
+    }
+
+    #[test]
+    fn an_edit_whose_photo_has_no_sidecar_of_its_own_follows_the_argentum_that_renders_it() {
+        let rule = Rule::of(None, "build-1");
+        assert_eq!(rule.key().as_deref(), Some("latest:build-1"));
+        assert!(rule.made(Some("latest:build-1")));
+        assert!(!Rule::of(None, "build-2").made(Some("latest:build-1")), "an update: made again");
+        assert!(!rule.made(None), "made before renders kept their rule, by an Argentum not known");
+        assert!(!rule.made(Some("mark:pull")), "made while the photo had a sidecar of its own");
+    }
+
+    #[test]
+    fn a_mark_not_read_yet_takes_any_render_made_by_a_mark() {
+        let unknown = Rule::of(Some(None), "build-1");
+        assert_eq!(unknown.key(), None, "recorded as not known");
+        assert!(unknown.made(None) && unknown.made(Some("mark:pull")) && unknown.made(Some("mark:")));
+        assert!(!unknown.made(Some("latest:build-1")), "a sidecar of its own came since");
     }
 }
