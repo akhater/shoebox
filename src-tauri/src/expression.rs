@@ -699,7 +699,7 @@ mod tests {
     fn time_a_read() {
         let Some(gpu) = models() else { return };
         let (landmarks, blendshapes) = crate::models::expression_models();
-        let cpu_session = |p: &std::path::Path| Session::builder().unwrap().commit_from_file(p).unwrap();
+        let cpu_session = |p: &std::path::Path| crate::ai::cpu_session(p).unwrap();
         let cpu = Reader::with((cpu_session(&landmarks), false), (cpu_session(&blendshapes), false)).unwrap();
         let img = fixture("eyes_open.jpg");
         let mut readers = vec![("CPU", &cpu)];

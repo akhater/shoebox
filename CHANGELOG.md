@@ -23,6 +23,8 @@ Newest first. Same format and versioning as Argentum.
   that keep their rule are not rendered again after an update. A version
   made again shows its new picture everywhere, the viewer's version switch
   included.
+- **The AI runtime sends no telemetry.** Microsoft's Windows builds of ONNX
+  Runtime send usage data unless told not to; Shoebox now turns that off.
 
 ## 26.47.1 - 2026-11-17
 
