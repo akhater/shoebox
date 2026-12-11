@@ -30,7 +30,8 @@ Newest first. Same format and versioning as Argentum.
   catalog get the new answer: their sidecars are read again in the
   background when their disk is plugged in (at start, for the disks already
   there), or when their folder is shown or scanned. Before, a photo kept its
-  old mark until Argentum saved its edit again.
+  old mark until Argentum saved its edit again. Headless:
+  `shoebox-cli edits-again`.
 
 ## 26.47.1 - 2026-11-17
 
