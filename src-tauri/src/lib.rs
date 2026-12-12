@@ -786,7 +786,8 @@ fn scan_worker(app: AppHandle, cat: Arc<Catalog>, q: Arc<ScanQueue>, ai: Arc<AiQ
 /// 2 s (free) and re-reads volume details on change or every 15 s. A disk
 /// holding files that couldn't be read, or were left half-read by a Shoebox
 /// stopped mid-scan, gets them read again when it shows up (and at start, for
-/// the disks already there); lenses not read yet too.
+/// the disks already there); lenses not read yet too, and Argentum sidecars
+/// read by an older rule.
 fn volume_watcher(app: AppHandle, cat: Arc<Catalog>, scans: Arc<ScanQueue>, lenses: Arc<Kick>) {
     look_elsewhere(&app, &cat);
     let mut mask = volumes::drive_mask();
@@ -798,6 +799,7 @@ fn volume_watcher(app: AppHandle, cat: Arc<Catalog>, scans: Arc<ScanQueue>, lens
             if scan::failed_count(&cat, v).is_ok_and(|n| n > 0) {
                 scans.retry(v);
             }
+            read_sidecars_again(app.clone(), cat.clone(), v);
             // Listed by a Shoebox that read fewer formats: once more.
             for root in scan::roots_to_list_again(&cat, v).unwrap_or_default() {
                 scans.push(root, false);
@@ -824,6 +826,34 @@ fn volume_watcher(app: AppHandle, cat: Arc<Catalog>, scans: Arc<ScanQueue>, lens
             Err(e) => log::warn!("volume refresh failed: {e:#}"),
         }
     }
+}
+
+/// Reads again, in the background, the Argentum sidecars on disk `volume_id`
+/// read by an older rule (see [`edits::read_again`]): marks follow the rule
+/// of this Shoebox without a scan. One at a time per disk.
+fn read_sidecars_again(app: AppHandle, cat: Arc<Catalog>, volume_id: i64) {
+    static READING: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
+    if !READING.lock().unwrap().get_or_insert_default().insert(volume_id) {
+        return;
+    }
+    std::thread::spawn(move || {
+        match edits::read_again(&cat, volume_id) {
+            Ok(c) if c.read > 0 => {
+                log::info!(
+                    "{} Argentum sidecars read again by this rule, {} marks or edits changed",
+                    c.read,
+                    c.changed
+                );
+                if c.changed > 0 {
+                    let _ = app.emit("catalog-changed", ());
+                    app.state::<AppState>().renders.kick();
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("reading sidecars again: {e:#}"),
+        }
+        READING.lock().unwrap().get_or_insert_default().remove(&volume_id);
+    });
 }
 
 /// Looks for the sources that aren't here at the same path on the disks plugged in now (see

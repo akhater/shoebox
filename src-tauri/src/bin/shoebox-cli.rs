@@ -63,6 +63,10 @@
 //!                                catalog, as the window does when the user comes back from
 //!                                Argentum (a scan does it for every folder): "read" = sidecars
 //!                                read (new or changed), "changed" = photos whose mark or edit changed
+//!   shoebox-cli edits-again      reads again, on the disks plugged in now, the Argentum sidecars
+//!                                read by an older rule of what counts as an edit, as the window
+//!                                does at start and when a disk is plugged in: "read", "changed"
+//!                                as edits-check, "ms" = how long it took
 //!   shoebox-cli backup           consistent copies of the databases in backup\ (run it
 //!                                before each Kopia snapshot; see .kopiaignore)
 //!   shoebox-cli list [oldest|newest|name|added] [limit] [filters] [scope]   photos in grid order
@@ -488,6 +492,16 @@ fn main() -> anyhow::Result<()> {
         Some("edits-check") => {
             let folder = args.get(1).ok_or_else(|| anyhow::anyhow!("edits-check <folder>"))?;
             println!("{}", serde_json::to_string_pretty(&shoebox_lib::edits::check_folder(&cat, Path::new(folder))?)?);
+        }
+        Some("edits-again") => {
+            let started = std::time::Instant::now();
+            let (mut read, mut changed) = (0, 0);
+            for disk in cat.online_ids() {
+                let checked = shoebox_lib::edits::read_again(&cat, disk)?;
+                (read, changed) = (read + checked.read, changed + checked.changed);
+            }
+            let ms = started.elapsed().as_millis() as u64;
+            println!("{}", serde_json::json!({ "read": read, "changed": changed, "ms": ms }));
         }
         Some("backup") => {
             // Consistent copies of the databases in backup\ - Kopia's before-snapshot action.

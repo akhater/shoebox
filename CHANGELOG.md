@@ -25,6 +25,13 @@ Newest first. Same format and versioning as Argentum.
   included.
 - **The AI runtime sends no telemetry.** Microsoft's Windows builds of ONNX
   Runtime send usage data unless told not to; Shoebox now turns that off.
+- **Edited marks follow a newer rule without a rescan.** When Shoebox
+  learns more of what Argentum counts as an edit, the photos already in the
+  catalog get the new answer: their sidecars are read again in the
+  background when their disk is plugged in (at start, for the disks already
+  there), or when their folder is shown or scanned. Before, a photo kept its
+  old mark until Argentum saved its edit again. Headless:
+  `shoebox-cli edits-again`.
 
 ## 26.47.1 - 2026-11-17
 
