@@ -2,6 +2,8 @@
 
 Newest first. Same format and versioning as Argentum.
 
+## 26.50.2 - unreleased
+
 ## 26.50.1 - 2026-12-12
 
 ### Added
