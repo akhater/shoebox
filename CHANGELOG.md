@@ -2,7 +2,7 @@
 
 Newest first. Same format and versioning as Argentum.
 
-## 26.47.2 - unreleased
+## 26.50.1 - 2026-12-12
 
 ### Added
 
@@ -25,6 +25,11 @@ Newest first. Same format and versioning as Argentum.
   included.
 - **The AI runtime sends no telemetry.** Microsoft's Windows builds of ONNX
   Runtime send usage data unless told not to; Shoebox now turns that off.
+- **Edited marks match Argentum's current rule.** Lens Blur, Relight and
+  Fog count as edits while they are on, the newer tone renderings (Camera
+  Look and the film looks) are read as Argentum reads them, and a look's
+  grain counts towards the film mark. Checked against Argentum's own code
+  on 7,930 sidecars.
 - **Edited marks follow a newer rule without a rescan.** When Shoebox
   learns more of what Argentum counts as an edit, the photos already in the
   catalog get the new answer: their sidecars are read again in the
