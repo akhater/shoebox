@@ -4,6 +4,10 @@ Newest first. Same format and versioning as Argentum.
 
 ## 26.50.2 - unreleased
 
+### Changed
+
+- RAW files are read with dnglab's newer reader (rawler 0.8.0, commit `70760326`), the same revision Argentum uses. More cameras are recognised (Leica, Ricoh, GoPro, Hasselblad and others), and the embedded previews and file details come from the newer reader.
+
 ## 26.50.1 - 2026-12-12
 
 ### Added
